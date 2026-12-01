@@ -29,12 +29,13 @@ export function isImeComposing(event: KeyboardEvent | { nativeEvent: KeyboardEve
 }
 
 type Align = 'start' | 'center' | 'end';
-export function Popover({ anchor, onClose, label, align = 'start', className = '', children, focus = true }: {
-  anchor: HTMLElement | null; onClose: () => void; label: string; align?: Align; className?: string; children: React.ReactNode; focus?: boolean;
+export function Popover({ anchor, isAnchor, onClose, label, align = 'start', className = '', children, focus = true }: {
+  anchor: HTMLElement | null; isAnchor?: (target: Node) => boolean; onClose: () => void; label: string; align?: Align; className?: string; children: React.ReactNode; focus?: boolean;
 }) {
   const layer = useContext(LayerContext), ref = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState<{ left: number; top: number; maxHeight?: number } | null>(null);
   const close = useRef(onClose); close.current = onClose;
+  const isAnchorRef = useRef(isAnchor); isAnchorRef.current = isAnchor;
   useLayoutEffect(() => {
     const doc = anchor?.ownerDocument ?? layer?.ownerDocument;
     const win = doc?.defaultView;
@@ -81,31 +82,57 @@ export function Popover({ anchor, onClose, label, align = 'start', className = '
     };
     const previous = resolvePrevious();
     let restoreFocus = true;
+    let pointerInside = false;
     const focusables = () => pop ? [...pop.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])')].filter(el => el.getClientRects().length > 0 && el.tabIndex >= 0) : [];
     const frame = focus ? window.requestAnimationFrame(() => pop?.querySelector<HTMLElement>('[data-autofocus], [aria-checked="true"], input:not(:disabled):not([tabindex="-1"]), button:not(:disabled):not([tabindex="-1"]), [tabindex="0"]')?.focus({ preventScroll: true })) : 0;
-    const down = (event: PointerEvent) => { const target = event.target as Node; if (pop?.contains(target) || anchor?.contains(target)) return; restoreFocus = false; close.current(); };
+    const resetPointer = () => { pointerInside = false; };
+    const inAnchor = (target: Node | null) => !!(target && (anchor?.contains(target) || isAnchorRef.current?.(target)));
+    const down = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (pop?.contains(target) || inAnchor(target)) { pointerInside = true; return; }
+      pointerInside = false;
+      restoreFocus = false;
+      close.current();
+    };
     const key = (event: KeyboardEvent) => {
+      pointerInside = false;
       if (isImeComposing(event)) return;
       if (event.key === 'Escape') { event.stopPropagation(); event.preventDefault(); if (focus && previous?.isConnected) previous.focus({ preventScroll: true }); close.current(); return; }
       if (event.key === 'Tab' && focus && pop && pop.contains(doc.activeElement)) {
         const items = focusables();
         if (!items.length) return;
         const first = items[0], last = items[items.length - 1];
-        if (event.shiftKey && doc.activeElement === first) { event.preventDefault(); last.focus({ preventScroll: true }); }
+        if (event.shiftKey && (doc.activeElement === first || doc.activeElement === pop)) { event.preventDefault(); last.focus({ preventScroll: true }); }
         else if (!event.shiftKey && doc.activeElement === last) { event.preventDefault(); first.focus({ preventScroll: true }); }
       }
     };
-    const leave = (event: FocusEvent) => { if (!focus || pop?.contains(event.target as Node) || anchor?.contains(event.target as Node)) return; restoreFocus = false; close.current(); };
+    const leave = (event: FocusEvent) => {
+      const target = event.target as Node | null;
+      if (!focus || !target || pop?.contains(target) || inAnchor(target)) return;
+      if (pointerInside && (target === doc.body || (pop && target.contains(pop)) || (anchor && target.contains(anchor)))) return;
+      restoreFocus = false;
+      close.current();
+    };
     // Escape belongs to the floating layer before the host's document-level shortcuts.
-    doc.addEventListener('pointerdown', down, true); win.addEventListener('keydown', key, true); doc.addEventListener('focusin', leave);
+    doc.addEventListener('pointerdown', down, true);
+    doc.addEventListener('pointercancel', resetPointer, true);
+    doc.addEventListener('click', resetPointer);
+    doc.addEventListener('auxclick', resetPointer);
+    win.addEventListener('keydown', key, true);
+    doc.addEventListener('focusin', leave);
     return () => {
       window.cancelAnimationFrame(frame);
-      doc.removeEventListener('pointerdown', down, true); win.removeEventListener('keydown', key, true); doc.removeEventListener('focusin', leave);
-      if (focus && restoreFocus && previous?.isConnected && (pop?.contains(doc.activeElement) || doc.activeElement === doc.body)) previous.focus({ preventScroll: true });
+      doc.removeEventListener('pointerdown', down, true);
+      doc.removeEventListener('pointercancel', resetPointer, true);
+      doc.removeEventListener('click', resetPointer);
+      doc.removeEventListener('auxclick', resetPointer);
+      win.removeEventListener('keydown', key, true);
+      doc.removeEventListener('focusin', leave);
+      if (focus && restoreFocus && previous?.isConnected && (pop?.contains(doc.activeElement) || doc.activeElement === doc.body || doc.activeElement === layer)) previous.focus({ preventScroll: true });
     };
   }, [anchor, layer, focus]);
   if (!layer) return null;
-  return createPortal(<div ref={ref} role="dialog" aria-label={label} className={`ink-popover ${className}`} style={position ?? { visibility: 'hidden', left: 0, top: 0 }}>{children}</div>, layer);
+  return createPortal(<div ref={ref} role="dialog" aria-label={label} tabIndex={-1} className={`ink-popover ${className}`} style={position ?? { visibility: 'hidden', left: 0, top: 0 }}>{children}</div>, layer);
 }
 
 /** Anchored popover state: `toggle` from a button's click, `close` from inside. */

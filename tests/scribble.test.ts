@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { scribbleHits, scribbleRegion, eraseStrokeInRegion } from '../src/scribble';
+import { scribbleHits, scribbleRegion } from '../src/scribble';
 import { normalizePreferences } from '../src/preferences';
 import type { Element } from '../src/model';
 import type { ScenePoint } from '../src/geometry';
@@ -11,33 +11,73 @@ const zigzag = Array.from({ length: 61 }, (_, i) => {
 const ink = (points: ScenePoint[], extra = {}) => ({ id: 'ink', type: 'freedraw', x: 0, y: 0, angle: 0, points, ...extra }) as unknown as Extract<Element, { type: 'freedraw' }>;
 
 test('deliberate repeated scribbles recognise at different angles and zoom levels', () => {
-  for (const angle of [0, .4, Math.PI / 2, Math.PI]) for (const zoom of [.5, 1, 2]) {
+  for (const angle of [0, .4, Math.PI / 4, Math.PI / 2, Math.PI]) for (const zoom of [.5, 1, 2]) {
     const points = zigzag.map(([x, y]) => [(x * Math.cos(angle) - y * Math.sin(angle)) / zoom, (x * Math.sin(angle) + y * Math.cos(angle)) / zoom] as ScenePoint);
     assert.ok(scribbleRegion(points, zoom, 900));
   }
 });
-test('two reversals recognise short, narrow and sparsely sampled scribbles without changing raw points', () => {
+test('five or more complete sweeps recognise without changing raw points', () => {
   const gestures: ScenePoint[][] = [
-    zigzag.slice(0, 31),
-    [[0, 0], [120, 2], [0, 4], [120, 6]],
-    [[0, 0], [20, 2], [0, 4], [20, 6]],
+    zigzag.slice(0, 51),
+    [[0, 0], [120, 4], [0, 8], [120, 12], [0, 16], [120, 20]],
+    [[0, 0], [40, 4], [0, 8], [40, 12], [0, 16], [40, 20]],
   ];
-  for (const gesture of gestures) for (const angle of [0, .4, Math.PI / 2]) for (const zoom of [.5, 1, 2]) {
+  for (const gesture of gestures) for (const angle of [0, .4, Math.PI / 4, Math.PI / 2]) for (const zoom of [.5, 1, 2]) {
     const points = gesture.map(([x, y]) => [(x * Math.cos(angle) - y * Math.sin(angle)) / zoom, (x * Math.sin(angle) + y * Math.cos(angle)) / zoom] as ScenePoint);
     const original = structuredClone(points);
-    const region = scribbleRegion(points, zoom, 300);
-    assert.ok(region, 'Three sweeps should erase even with narrow spacing or few samples');
+    assert.ok(scribbleRegion(points, zoom, 300));
     assert.deepEqual(points, original);
   }
-  assert.ok(scribbleRegion(gestures[2], 1, 60));
-  assert.equal(scribbleRegion(gestures[2], 1, 30), null);
+});
+test('narrow M/W letters and four sweeps remain ink even with dense samples', () => {
+  const gestures: ScenePoint[][] = [
+    ...[12, 16, 20, 24].map(w => [[0, 40], [0, 0], [w / 2, 40], [w, 0], [w, 40]] as ScenePoint[]),
+    ...[16, 24].map(w => [[0, 0], [0, 40], [w / 2, 0], [w, 40], [w, 0]] as ScenePoint[]),
+    [[0, 0], [120, 4], [0, 8], [120, 12], [0, 16]],
+    zigzag.slice(0, 41),
+  ];
+  for (const gesture of gestures) {
+    const dense = gesture.flatMap((p, i) => i === 0 ? [p] : Array.from({ length: 10 }, (_, j) => {
+      const a = gesture[i - 1], t = (j + 1) / 10;
+      return [a[0] + (p[0] - a[0]) * t, a[1] + (p[1] - a[1]) * t] as ScenePoint;
+    }));
+    for (const points of [gesture, dense]) {
+      const original = structuredClone(points);
+      assert.equal(scribbleRegion(points, 1, 300), null);
+      assert.deepEqual(points, original);
+    }
+  }
+});
+test('screen size bounds use the principal span at every angle and zoom', () => {
+  // Paired equal heights keep the principal axis horizontal before rotation.
+  for (const span of [21.99, 22.01, 899.99, 900.01]) {
+    const gesture: ScenePoint[] = [-4, -4, 0, 0, 4, 4].map((y, i) => [(i % 2 ? 1 : -1) * span / 2, y]);
+    for (const angle of [0, Math.PI / 4, Math.PI / 2]) for (const zoom of [.5, 1, 2]) {
+      const points = gesture.map(([x, y]) => [(x * Math.cos(angle) - y * Math.sin(angle)) / zoom, (x * Math.sin(angle) + y * Math.cos(angle)) / zoom] as ScenePoint);
+      assert.equal(scribbleRegion(points, zoom, 300) !== null, span >= 22 && span <= 900);
+    }
+  }
+});
+test('two reversals, small gestures and out-of-range durations remain ink', () => {
+  for (const points of [zigzag.slice(0, 31), [[0, 0], [120, 2], [0, 4], [120, 6]],
+    [[0, 0], [21, 2], [0, 4], [21, 6], [0, 8]] ] as ScenePoint[][]) {
+    const original = structuredClone(points);
+    assert.equal(scribbleRegion(points, 1, 300), null);
+    assert.deepEqual(points, original);
+  }
+  for (const elapsed of [0, 79, 2201, 3500]) assert.equal(scribbleRegion(zigzag, 1, elapsed), null);
+  for (const elapsed of [80, 2200]) assert.ok(scribbleRegion(zigzag, 1, elapsed));
 });
 test('ordinary letters, circles, underlines, slow hatching and short zigzags remain ink', () => {
   assert.equal(scribbleRegion(zigzag, 1, 4000), null);
   for (const points of [
     [[0, 0], [120, 2], [0, 4]], // Only one reversal.
     [[0, 40], [20, 0], [40, 40], [60, 0], [80, 40]], // M/W letter.
-    [[0, 0], [80, 0], [0, 40], [80, 40]], // Z letter.
+    [[0, 0], [40, 0], [80, 0], [0, 40], [80, 40]], // Z letter.
+    [[0, 40], [0, 0], [20, 40], [40, 0], [40, 40]], // M letter.
+    [[0, 0], [20, 40], [40, 0], [60, 40], [80, 0]], // W letter.
+    [[0, 0], [40, 40], [0, 40], [40, 0], [0, 0], [40, 40]], // Squarish, low axial ratio.
+    [[0, 0], [40, 0], [10, 15], [35, 15], [5, 30]], // Joined CJK bends.
     [[0, 0], [120, .5], [0, 1], [120, 1.5]], // Degenerate envelope.
   ] as ScenePoint[][]) assert.equal(scribbleRegion(points, 1, 300), null);
   assert.equal(scribbleRegion(zigzag.slice(0, 25), 1, 300), null);
@@ -62,34 +102,37 @@ test('older writing preferences receive scribble default and explicit opt-out pe
   assert.equal(normalizePreferences({ pen: { pressure: true } }).pen.scribble, true);
   assert.equal(normalizePreferences({ pen: { scribble: false } }).pen.scribble, false);
 });
-test('sensitive scribble recognises natural CJK/square scribbles and erases everything inside the scribbled region', () => {
-  // Brisk 4-sweep square scribble over a single CJK character (height ≈ span, slightly shorter middle sweeps).
+test('CJK scribbles hit whole handwriting and highlighter lines without splitting crossing strokes', () => {
+  // Five brisk sweeps cover a single CJK character with a clear dominant axis.
   const cjkScribble: ScenePoint[] = [
-    [0, 0], [40, 8], [8, 16], [36, 24], [4, 32], [38, 38],
+    [0, 0], [40, 5], [0, 10], [40, 15], [0, 20], [40, 25],
   ];
   const region = scribbleRegion(cjkScribble, 1, 450);
   assert.ok(region && region.length >= 3);
 
-  // eraseStrokeInRegion deletes enclosed strokes whole and slices long crossing strokes cleanly at the region boundary.
-  const boxRegion: ScenePoint[] = [[0, 0], [100, 0], [100, 50], [0, 50]];
-  const enclosed = ink([[10, 10], [80, 40]]);
-  assert.equal(eraseStrokeInRegion(enclosed, boxRegion).length, 0);
+  const boxRegion: readonly ScenePoint[] = [[0, 0], [100, 0], [100, 50], [0, 50]];
+  // A continuous character has tips outside the region, but most of its length is covered.
+  const character = ink([[-8, 10], [90, 10], [90, 40], [10, 40], [10, -8]], {
+    pressures: [.2, .4, .6, .8, .3], customData: { inkRawPoints: [[-8, 10], [90, 10]] },
+  });
+  const original = structuredClone(character);
+  assert.equal(scribbleHits(character, boxRegion), true);
+  assert.deepEqual(character, original);
 
-  const crossing = ink([[-200, 25], [300, 25]], { simulatePressure: false, pressures: [0.2, 0.8] });
-  const remaining = eraseStrokeInRegion(crossing, boxRegion);
-  assert.equal(remaining.length, 2);
-  // Left surviving piece ends at x=0; right surviving piece starts at x=100.
-  assert.ok(Math.abs(remaining[0].x + remaining[0].width - 0) < 1e-6);
-  assert.ok(Math.abs(remaining[1].x - 100) < 1e-6);
+  const highlighter = { ...ink([[-10, 25], [110, 25]]), type: 'line', customData: { inkKind: 'highlighter' } } as unknown as Element;
+  assert.equal(scribbleHits(highlighter, boxRegion), true);
+  assert.equal(scribbleHits({ ...highlighter, locked: true }, boxRegion), false);
+  assert.equal(scribbleHits({ ...highlighter, customData: { inkKind: 'pen' } }, boxRegion), false);
 
-  // 50% covered long line (1000 units, middle 500 inside scribble) keeps both 250-unit outside halves!
-  const halfCovered = ink([[0, 25], [1000, 25]]);
-  const halves = eraseStrokeInRegion(halfCovered, [[250, 0], [750, 0], [750, 50], [250, 50]]);
-  assert.equal(halves.length, 2);
-  assert.ok(Math.abs(halves[0].width - 250) < 1e-6);
-  assert.ok(Math.abs(halves[1].x - 750) < 1e-6 && Math.abs(halves[1].width - 250) < 1e-6);
-
-  // Locked ink and non-ink shapes stay untouched.
-  assert.equal(eraseStrokeInRegion(ink([[10, 10], [80, 40]], { locked: true }), boxRegion)[0].id, 'ink');
-  assert.equal(eraseStrokeInRegion({ ...enclosed, type: 'rectangle' } as unknown as Element, boxRegion).length, 1);
+  const crossing = ink([[-200, 25], [300, 25]], { simulatePressure: false, pressures: [.2, .8] });
+  const crossingOriginal = structuredClone(crossing);
+  assert.equal(scribbleHits(crossing, boxRegion), false);
+  assert.deepEqual(crossing, crossingOriginal);
+  assert.equal(scribbleHits(ink([[0, 25], [1000, 25]]), [[250, 0], [750, 0], [750, 50], [250, 50]]), false);
+  assert.equal(scribbleHits({ ...character, locked: true }, boxRegion), false);
+  assert.equal(scribbleHits({ ...character, type: 'rectangle' } as unknown as Element, boxRegion), false);
+  assert.equal(scribbleHits(character, [[0, 0], [100, 0]]), false);
+  assert.equal(scribbleHits(ink([[10, 10]]), boxRegion), true);
+  assert.equal(scribbleHits(ink([[10, 10], [80, 40]], { x: 200, angle: Math.PI / 2 }), boxRegion), false);
+  assert.equal(scribbleHits(ink([[10, 10], [80, 40]], { angle: Math.PI / 2 }), boxRegion), true);
 });

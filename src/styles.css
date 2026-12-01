@@ -731,6 +731,7 @@
   background: var(--ink-glass-heavy); -webkit-backdrop-filter: saturate(180%) blur(16px); backdrop-filter: saturate(180%) blur(16px);
   box-shadow: var(--ink-shadow-hud); animation: ink-popover-in .13s cubic-bezier(.2, .8, .2, 1);
 }
+.ink-popover:focus { outline: none; }
 .ink-popover[data-keyboard] { animation: none; }
 .ink-popover-title { padding: 6px 10px 8px; font-weight: 600; font-size: 13px; letter-spacing: -.01em; }
 .ink-popover-subtitle { padding: 10px 10px 6px; color: var(--ink-muted); font-size: 11.5px; font-weight: 600; }

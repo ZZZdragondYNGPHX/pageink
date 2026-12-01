@@ -1433,10 +1433,12 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
     </div>}
     <ToolShelf tool={dockTool} onTool={setTool} prefs={prefs} store={store} onRevealAllTapes={revealAllTapes}/>
     <div className="ink-dock-end">
-      <IconButton icon="plus" label="插入与排版" data-anchor="insert" aria-expanded={pop.open === 'insert' || pop.open === 'mixed' || pop.open === 'cards'} className={`ink-toolbox-trigger${secondaryToolActive ? ' has-active' : ''}`} onClick={event => pop.toggle('insert', event.currentTarget)}>
+      <IconButton icon="plus" label="插入与排版" data-anchor="insert" aria-expanded={pop.open === 'insert' || pop.open === 'mixed' || pop.open === 'cards'} className={`ink-toolbox-trigger${secondaryToolActive ? ' has-active' : ''}`}
+        onClick={event => { const target = event.currentTarget; pop.set(current => current && (current.id === 'insert' || ((current.id === 'mixed' || current.id === 'cards') && current.anchor === target)) ? null : { id: 'insert', anchor: target }); }}>
         {secondaryToolActive && <span className="ink-active-dot" aria-hidden="true"/>}
       </IconButton>
-      <IconButton icon="toolbox" label="辅助工具" data-anchor="toolbox" aria-expanded={pop.open === 'toolbox' || pop.open === 'elements' || pop.open === 'layers'} className={`ink-toolbox-trigger${activeAuxCount > 0 ? ' has-active' : ''}`} onClick={event => pop.toggle('toolbox', event.currentTarget)}>
+      <IconButton icon="toolbox" label="辅助工具" data-anchor="toolbox" aria-expanded={pop.open === 'toolbox' || pop.open === 'elements' || pop.open === 'layers' || (pop.open === 'page-settings' && pop.anchor?.dataset.anchor === 'toolbox')} className={`ink-toolbox-trigger${activeAuxCount > 0 ? ' has-active' : ''}`}
+        onClick={event => { const target = event.currentTarget; pop.set(current => current && (current.id === 'toolbox' || ((current.id === 'elements' || current.id === 'layers' || current.id === 'page-settings') && current.anchor === target)) ? null : { id: 'toolbox', anchor: target }); }}>
         {activeAuxCount > 0 && <span className="ink-active-dot" aria-hidden="true"/>}
       </IconButton>
     </div>
@@ -1463,7 +1465,7 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
             <IconButton icon="close" label="收起侧栏" onClick={() => closeSidebar(true)}/></div>
           <div className="ink-sidebar-panel" id={`${sidebarId}-panel`} role="tabpanel" aria-labelledby={`${sidebarId}-${sidebarTab}`}>
           {paged && sidebarTab === 'pages' && <PageList session={session} pdf={pdf} current={currentPageId} onSelect={goToPage} onAdd={() => addPage()}
-            onOpenSettings={anchor => openSettings(currentPageId, anchor)} onDragLink={dragLink}
+            onOpenSettings={anchor => { if (pop.open === 'page-settings' && pop.anchor === anchor) pop.close(); else openSettings(currentPageId, anchor); }} onDragLink={dragLink}
             onMenu={(id, anchor) => { setTarget(id); pop.set({ id: 'page-menu', anchor }); }}/>}
           {hasOutline && sidebarTab === 'outline' && pdf && <OutlineList pdf={pdf} pages={manifest.pages} currentPdfPage={currentPage?.pdfPage} onSelect={goToPage} onDragLink={dragLink}/>}
           {sidebarTab === 'bookmarks' && <BookmarkList regions={manifest.regions} pageNumber={id => paged ? indexOf(id) + 1 : 0} onOpen={openRegion}

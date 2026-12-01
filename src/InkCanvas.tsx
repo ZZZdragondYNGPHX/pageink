@@ -14,7 +14,7 @@ import { setInkGestureActive } from './ink-viewport';
 import { stabilizedRawPoints } from './ink-input';
 import type { ViewMemory } from './host';
 import { cardReference } from './cards';
-import { scribbleRegion, eraseStrokeInRegion } from './scribble';
+import { scribbleRegion, scribbleHits } from './scribble';
 import { closedLoopPolygon, hitStrokePath, recognizeShape, RecognizedShape, strokeWorldPoints } from './ink-gestures';
 import { createTapeElement, findTapeAt, isTapeElement, isTapeRevealed } from './tape';
 import { createRulerLineElement, projectAlongRulerEdge, rulerEdgeProjection, RulerState } from './ruler';
@@ -720,8 +720,7 @@ export const InkCanvas = React.memo(React.forwardRef<CanvasHandle | null, Props>
     const patches = new Map<string, Element[]>();
     for (const e of candidates) {
       if (e.id === stroke.id) continue;
-      const remaining = eraseStrokeInRegion(e, region);
-      if (remaining.length !== 1 || remaining[0] !== e) patches.set(e.id, remaining);
+      if (scribbleHits(e, region)) patches.set(e.id, []);
     }
     if (!patches.size) return false; // An ordinary mark on blank paper remains ink.
     // Remove the gesture itself before recording: undo restores only the original handwriting.
@@ -1165,7 +1164,7 @@ export const InkCanvas = React.memo(React.forwardRef<CanvasHandle | null, Props>
     if (event.pointerType === 'pen') lastPenTime.current = performance.now();
     if (event.pointerType === 'touch' && penDown.current) { event.stopPropagation(); return; }
     const stroke = scribble.current;
-    if (stroke?.id === event.pointerId && !stroke.finished && performance.now() - stroke.started > 3500) scribble.current = null;
+    if (stroke?.id === event.pointerId && !stroke.finished && performance.now() - stroke.started > 2200) scribble.current = null;
     if (tool.erase && event.pointerType !== 'touch' && eraserCursor.current) {
       const [x, y] = local(event), r = tool.erase.radius;
       eraserCursor.current.classList.add('is-visible');

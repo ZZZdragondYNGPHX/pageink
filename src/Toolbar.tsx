@@ -28,8 +28,9 @@ const SHAPES: { value: ShapeKind; label: string; icon: string }[] = [
   { value: 'line', label: '直线', icon: 'line' }, { value: 'arrow', label: '箭头', icon: 'arrow' },
 ];
 
-export function ToolButtons({ tool, onTool }: { tool: ToolId; onTool: (tool: ToolId, anchor: HTMLElement) => void }) {
-  const tools = useRef<HTMLDivElement>(null);
+export function ToolButtons({ tool, onTool, containerRef }: { tool: ToolId; onTool: (tool: ToolId, anchor: HTMLElement) => void; containerRef?: React.RefObject<HTMLDivElement> }) {
+  const localTools = useRef<HTMLDivElement>(null);
+  const tools = containerRef ?? localTools;
   useEffect(() => {
     const element = tools.current;
     if (!element) return;
@@ -57,6 +58,8 @@ export function ToolShelf({ tool, onTool, prefs, store, onRevealAllTapes }: {
   tool: ToolId; onTool: (tool: ToolId) => void; prefs: Preferences; store: PreferenceStore; onRevealAllTapes?: (revealed: boolean) => void;
 }) {
   const pop = useAnchor<'options'>();
+  const toolsRef = useRef<HTMLDivElement>(null);
+  const styleTriggerRef = useRef<HTMLButtonElement>(null);
   const definition = [...WRITING_TOOLS, ...SECONDARY_TOOLS].find(t => t.id === tool)!;
   const color = tool === 'highlighter' ? prefs.highlighter.color : tool === 'tape' ? prefs.tape.color : tool === 'text' ? prefs.text.color : tool === 'shape' ? prefs.shape.color : prefs.pen.color;
   const colors = tool === 'highlighter' ? HIGHLIGHTER_COLORS : tool === 'tape' ? TAPE_COLORS : PEN_COLORS;
@@ -94,7 +97,7 @@ export function ToolShelf({ tool, onTool, prefs, store, onRevealAllTapes }: {
     : tool === 'text' ? `${prefs.text.size}` : tool === 'pen' ? `${prefs.pen.width}` : tool === 'highlighter' ? `${prefs.highlighter.width}` : `${prefs.shape.width}`;
   const showTriggerLabel = tool === 'eraser' || tool === 'capture';
   return <>
-    <ToolButtons tool={tool} onTool={(next, anchor) => {
+    <ToolButtons containerRef={toolsRef} tool={tool} onTool={(next, anchor) => {
       if (tool === next && configurable) pop.toggle('options', anchor);
       else { pop.close(); onTool(next); }
     }}/>
@@ -114,7 +117,7 @@ export function ToolShelf({ tool, onTool, prefs, store, onRevealAllTapes }: {
           })}
         </div>;
       })()}
-      <button type="button" className={`ink-style-trigger${showTriggerLabel ? ' has-label' : ''}`} aria-label={`${definition.label}设置`} aria-expanded={pop.open === 'options'} onClick={event => pop.toggle('options', event.currentTarget)}>
+      <button ref={styleTriggerRef} type="button" className={`ink-style-trigger${showTriggerLabel ? ' has-label' : ''}`} aria-label={`${definition.label}设置`} aria-expanded={pop.open === 'options'} onClick={event => pop.toggle('options', event.currentTarget)}>
         {colored ? <span className="ink-style-dot" style={{ background: color }} aria-hidden="true"/> : <InkIcon name={definition.icon}/>}
         {showTriggerLabel && <span className="ink-style-label">{detail}</span>}
         <InkIcon name="down"/>
@@ -127,7 +130,7 @@ export function ToolShelf({ tool, onTool, prefs, store, onRevealAllTapes }: {
       {tool === 'tape' && onRevealAllTapes && <><IconButton icon="eye" label="揭开当前页所有胶带" className="ink-toggle-icon" onClick={() => onRevealAllTapes(true)}/><IconButton icon="eyeOff" label="重新遮盖当前页所有胶带" className="ink-toggle-icon" onClick={() => onRevealAllTapes(false)}/></>}
       {colored && !usesPenSlots && <div className="ink-quick-colors"><Swatches colors={colors.slice(0, 4)} value={color} onChange={setColor} label="常用颜色" custom={false}/></div>}
     </div>}
-    {pop.open === 'options' && <Popover anchor={pop.anchor} onClose={pop.close} label={`${definition.label}设置`} align="end" className="ink-tool-popover">
+    {pop.open === 'options' && <Popover anchor={pop.anchor} isAnchor={target => Boolean(styleTriggerRef.current?.contains(target) || toolsRef.current?.querySelector('.ink-tool[aria-pressed="true"]')?.contains(target))} onClose={pop.close} label={`${definition.label}设置`} align="end" className="ink-tool-popover">
       <div className="ink-popover-title">{definition.label}</div>
       <div className="ink-options" role="group" aria-label="工具选项"><ToolOptions tool={tool} prefs={prefs} store={store} onRevealAllTapes={onRevealAllTapes}/></div>
     </Popover>}
@@ -179,7 +182,7 @@ export function ToolOptions({ tool, prefs, store, onRevealAllTapes }: { tool: To
       {divider}
       <Switch label="画圈长按套索" hint="画闭合圈后长按该笔划（或圈住内容停顿），直接无边选中" checked={prefs.pen.circleLasso} onChange={circleLasso => store.update({ pen: { circleLasso } })}/>
       <Switch label="一笔成形" hint="画直线、箭头、圆、矩形或菱形末尾停顿，自动规整" checked={prefs.pen.holdToShape} onChange={holdToShape => store.update({ pen: { holdToShape } })}/>
-      <Switch label="涂划擦除" hint="来回快速涂划即可清除涂划范围内的全部笔迹" checked={prefs.pen.scribble} onChange={scribble => store.update({ pen: { scribble } })}/>
+      <Switch label="涂划擦除" hint="快速来回涂划即可整笔清除被覆盖的笔迹" checked={prefs.pen.scribble} onChange={scribble => store.update({ pen: { scribble } })}/>
     </>;
     case 'highlighter': return <>
       <Swatches colors={HIGHLIGHTER_COLORS} value={prefs.highlighter.color} onChange={color => { const penSlots = syncSlot('highlighter', { color }); store.update({ highlighter: { color }, ...(penSlots ? { penSlots } : {}) }); }} label="荧光笔颜色"/>{divider}
