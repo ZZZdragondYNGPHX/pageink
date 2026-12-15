@@ -5,7 +5,7 @@ import { Session } from './session';
 import { PdfService } from './pdf';
 import { Element, Margins, Page, Rect, Region, newPage, uid, PageTemplate } from './model';
 import { bounds, cloneElements, constrainMargins, polygonBounds, ScenePoint } from './geometry';
-import { placementAt, toLocalRect } from './layout';
+import { placementAt, toLocalRect, toSceneRect } from './layout';
 import { capturePdf } from './capture';
 import { pack, pagePng, png, readingPdf, PdfExportOptions } from './export';
 import { IconButton, InkIcon } from './InkIcon';
@@ -40,7 +40,11 @@ import { ElementsPanel } from './ElementsPanel';
 import { prepareLibraryInsert, type SavedElementItem } from './elements-library';
 import { RulerOverlay } from './RulerOverlay';
 import type { RulerState } from './ruler';
-import { setAllTapesRevealed, toggleTapeElement } from './tape';
+import { isTapeElement, setAllTapesRevealed, tapeIntersectsRect, toggleTapeElement } from './tape';
+import { PracticeDialog } from './PracticeDialog';
+import type { PracticeDialogProps, PracticeDialogResult } from './practice-types';
+import { cloneRegionWithoutPractice, practiceContextRect, practiceRenderScale, stripReviewFromElements, validateInkReviewAnchor, validatePracticeRegionMeta } from './review-model';
+import { renderArea } from './preview';
 
 export interface WorkspaceProps { session: Session; pdf?: PdfService; host: WorkspaceHost }
 type PopoverId = 'export' | 'insert' | 'toolbox' | 'page-settings' | 'zoom' | 'scratch-zoom' | 'jump' | 'page-menu' | 'bookmark-menu' | 'selection-color' | 'selection-layers' | 'selection-more' | 'pdf-text' | 'mixed' | 'cards' | 'layers' | 'elements';
@@ -82,7 +86,7 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
     const snapshot = () => {
       const m = session.manifest;
       const pKey = m.pages.map(p => `${p.id}:${p.width}x${p.height}:${p.template}:${p.pdfPage ?? 0}:${p.margins.top},${p.margins.right},${p.margins.bottom},${p.margins.left}`).join('|');
-      const rKey = m.regions.map(r => `${r.id}:${r.title}:${r.pageId}`).join('|');
+      const rKey = m.regions.map(r => `${r.id}:${r.title}:${r.pageId}:${r.practice?.maskMode}:${r.practice?.concepts?.length}`).join('|');
       return `${session.saveState}|${session.saveError}|${session.conflictPath}|${session.sourceIssue}|${session.bodyHistory.canUndo ? 1 : 0}${session.bodyHistory.canRedo ? 1 : 0}${session.scratchHistory.canUndo ? 1 : 0}${session.scratchHistory.canRedo ? 1 : 0}|${session.navigation?.token ?? ''}|${m.pdf?.path ?? ''}|${pKey}|${rKey}`;
     };
     let last = snapshot();
@@ -141,6 +145,16 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
   const [selection, setSelection] = useState<SelectionInfo | null>(null);
   const [scratchSelection, setScratchSelection] = useState<SelectionInfo | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
+  const [practiceDialog, setPracticeDialog] = useState<PracticeDialogProps>();
+  useLayoutEffect(() => {
+    if (!practiceDialog || !bodyLayer) return;
+    const trigger = bodyLayer.ownerDocument.activeElement;
+    bodyLayer.inert = true;
+    return () => {
+      bodyLayer.inert = false;
+      if (trigger?.instanceOf(HTMLElement) && trigger.isConnected && bodyLayer.contains(trigger)) trigger.focus({ preventScroll: true });
+    };
+  }, [practiceDialog, bodyLayer]);
   const [target, setTarget] = useState<string | null>(null);
   const [jumpError, setJumpError] = useState('');
   const [dragOver, setDragOver] = useState(false);
@@ -203,7 +217,7 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
     if (!win) return;
     const onGlobalEscape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || isImeComposing(event) || event.defaultPrevented) return;
-      if (layer.querySelector('.ink-popover, .ink-card-editor') || doc.querySelector('.modal-container')) return;
+      if (layer.querySelector('.ink-popover, .ink-card-editor, .ink-practice-dialog') || doc.querySelector('.modal-container')) return;
       const leaf = layer.closest('.workspace-leaf');
       if (leaf && !leaf.classList.contains('mod-active')) return;
       const active = doc.activeElement as HTMLElement | null;
@@ -414,10 +428,13 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
       const source = manifest.pages[idx];
       if (!source) return;
       const copy: Page = { ...structuredClone(source), id: uid() };
-      session.change(copy.id, cloneElements(await session.load(id), 0, 0), false);
+      session.change(copy.id, stripReviewFromElements(cloneElements(await session.load(id), 0, 0)), false);
       await applyPagesLayout(() => {
         const latestIdx = indexOf(id);
         manifest.pages.splice((latestIdx >= 0 ? latestIdx : manifest.pages.length - 1) + 1, 0, copy);
+        for (const region of manifest.regions.filter(r => r.pageId === id)) {
+          manifest.regions.push({ ...cloneRegionWithoutPractice(region), id: uid(), pageId: copy.id });
+        }
       }, copy.id);
     }));
   }
@@ -774,6 +791,96 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
     }));
   }
 
+  // ---------- practice ----------
+  const openPracticeForDocument = () => run(async () => {
+    await session.flush();
+    await host.openPractice?.({ mode: 'document', documentId: manifest.id, documentTitle: host.fileName() });
+  });
+  function editPractice(pageId: string, rect: Rect, region?: Region, tape?: Element) {
+    if (practiceDialog || isPreview || editingCard) return;
+    const page = manifest.pages.find(p => p.id === pageId);
+    if (!page) { toast.show({ kind: 'error', message: '找不到重练题所在的页面。' }); return; }
+    const previous = tape?.customData?.inkReview ?? region?.practice;
+    const title = region?.title ?? (tape ? previous?.title || previous?.prompt || '胶带遮挡' : `重练题 ${manifest.regions.length + 1}`);
+    const maskMode = tape ? 'tapes' : region?.practice?.maskMode ?? 'cutoff';
+    const hasTapes = () => {
+      const handle = body.current, placement = handle?.layout().byId.get(pageId);
+      if (!handle || !placement) return false;
+      const area = toSceneRect(rect, placement);
+      return handle.elements(pageId).some(e => tapeIntersectsRect(e, area));
+    };
+    const commit = (result?: PracticeDialogResult) => enqueue('body', async () => {
+      const handle = body.current;
+      if (!mounted.current || !handle || session.conflictPath || !manifest.pages.includes(page)) throw Error('笔记或页面已更改，请重新选择。');
+      const anchor = result && validateInkReviewAnchor({
+        version: 1, reviewId: previous?.reviewId ?? uid(), createdAt: previous?.createdAt ?? Date.now(),
+        ...(tape && { title: result.title.trim() || title }), concepts: result.concepts, prompt: result.prompt.trim() || undefined,
+      });
+      if (tape) {
+        const changed = await handle.transformScene(elements => {
+          const target = elements.find(e => e.id === tape.id && isTapeElement(e));
+          if (!target || target.customData?.inkReview?.reviewId !== previous?.reviewId) throw Error('胶带已更改，请重新选择。');
+          const customData = { ...target.customData };
+          if (anchor) customData.inkReview = anchor;
+          else delete customData.inkReview;
+          return { changed: true, elements: elements.map(e => e === target ? revised(e, { customData }) : e) };
+        });
+        if (!changed) throw Error('未能更新胶带，请重新选择。');
+      } else {
+        if (region && (!manifest.regions.includes(region) || region.practice !== previous)) throw Error('书签已更改，请重新选择。');
+        if (result?.maskMode === 'tapes' && !hasTapes()) throw Error('区域内没有遮挡胶带，请先添加胶带或选择其他遮挡方式。');
+        const practice = result && validatePracticeRegionMeta({ ...anchor, maskMode: result.maskMode,
+          ...(result.maskMode === 'cutoff' && { cutoffY: result.cutoffY }) }, rect.height);
+        session.editLayout(() => {
+          const target = region ?? { ...rect, id: uid(), pageId, title };
+          if (practice && result) {
+            target.title = result.title.trim() || title;
+            target.practice = practice;
+            if (!region) manifest.regions.push(target);
+          } else delete target.practice;
+        });
+      }
+      toast.show({ kind: 'success', message: result ? '已保存重练题' : '已移除重练', action: { label: '撤销', run: () => undo() } });
+      run(() => session.save());
+    });
+    pop.close();
+    setPracticeDialog({
+      open: true,
+      draft: { kind: tape ? 'tape' : 'region', rect, title, maskMode, hasTapes: hasTapes(), reviewId: previous?.reviewId,
+        cutoffY: region?.practice?.cutoffY ?? rect.height * .42, concepts: [...(previous?.concepts ?? [])], prompt: previous?.prompt ?? '' },
+      renderPreview: async signal => {
+        await body.current?.flush();
+        const scale = practiceRenderScale(rect, 3);
+        return renderArea(session, page, rect, scale, pdf, signal);
+      },
+      listConcepts: () => host.listConcepts?.() ?? [],
+      loadAttempts: host.listPracticeAttempts?.bind(host),
+      onOpenConcept: host.linkPracticeConcept && (path => host.linkPracticeConcept!(path, { page: pageId, region: region?.id, title })),
+      onSave: commit, onRemove: previous ? () => commit() : undefined, onClose: () => setPracticeDialog(undefined),
+    });
+  }
+  const editRegionPractice = (region: Region) => {
+    const { x, y, width, height } = region;
+    editPractice(region.pageId, { x, y, width, height }, region);
+  };
+  function markSelectionForPractice() {
+    const handle = body.current, selected = handle?.selected() ?? [], box = bounds(selected);
+    if (!handle || !box || reading || selection?.busy) {
+      toast.show({ kind: 'info', message: '请先选中正文笔迹、批注或胶带。' }); return;
+    }
+    const tape = selected.length === 1 && isTapeElement(selected[0]) ? selected[0] : undefined;
+    const layout = handle.layout(), pageId = handle.pageOf(selected[0]);
+    const owner = pageId && selected.every(e => handle.pageOf(e) === pageId) ? layout.byId.get(pageId) : undefined;
+    const placement = owner ?? placementAt(layout, box.y + box.height / 2);
+    run(() => {
+      const rect = practiceContextRect(toLocalRect(box, placement), placement.page, manifest.mode, tape ? 'tape' : 'region');
+      const existing = !tape && manifest.regions.find(r => r.pageId === placement.page.id &&
+        Math.abs(r.x - rect.x) < .01 && Math.abs(r.y - rect.y) < .01 && Math.abs(r.width - rect.width) < .01 && Math.abs(r.height - rect.height) < .01);
+      if (existing) editRegionPractice(existing);
+      else editPractice(placement.page.id, rect, undefined, tape);
+    });
+  }
+
   // ---------- bookmarks & links ----------
   const copyLink = (options: { page?: string; region?: string; embed?: boolean }) => run(async () => {
     await session.flush(); await host.copyLink(options);
@@ -953,7 +1060,7 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
     } finally { clipboardBusy.current = false; }
   }
   const canAcceptDrop = (dt: DataTransfer | null) => {
-    if (!dt || isPreview || (reading && !scratchOpen) || resolving || editingCard) return false;
+    if (!dt || isPreview || (reading && !scratchOpen) || resolving || editingCard || practiceDialog) return false;
     const types = [...(dt.types ?? [])];
     if (types.includes('application/x-pageink-link')) return false;
     return types.includes('Files') || types.includes('text/plain') || types.includes('text/uri-list');
@@ -1133,7 +1240,7 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
     } finally { clipboardBusy.current = false; }
   }
   const onPaste = (event: React.ClipboardEvent) => {
-    if (resolving || editingCard) return;
+    if (resolving || editingCard || practiceDialog) return;
     const element = event.target as HTMLElement;
     if (element.closest('input, textarea, select, [contenteditable=true]')) return;
     const surface: 'body' | 'scratch' = element.closest('.ink-scratch') ? 'scratch' : 'body';
@@ -1176,7 +1283,13 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
       task.signal.throwIfAborted();
       let bytes: ArrayBuffer, extension: string, detail = '';
       const progress = (done: number, total: number) => toast.update(id, { message: `正在导出${label} ${done}/${total}` });
-      if (kind === 'package') { bytes = toArrayBuffer(await pack(session, progress, task.signal)); extension = 'inkpack'; detail = '包含正文、草稿纸、图片、原 PDF 与引用时的文字原件快照，可恢复编辑'; }
+      if (kind === 'package') {
+        const reviewBackup = await host.exportReviewBackup?.(task.signal);
+        bytes = toArrayBuffer(await pack(session, progress, task.signal, { reviewBackup }));
+        extension = 'inkpack';
+        detail = '包含正文、草稿纸、图片、原 PDF 和引用时的文字原件快照，' +
+          (reviewBackup?.events.length ? '含重练历史，可恢复编辑' : '不含重练历史，可恢复编辑');
+      }
       else if (kind === 'pdf') {
         const options: PdfExportOptions = {
           paper,
@@ -1202,12 +1315,15 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
 
   // ---------- navigation requests (links, embeds, sources) ----------
   const navigationToken = useRef('');
+  // A tab revealed from the practice arena can still have a zero-size canvas until its next resize.
+  const viewportReady = useView(views, v => v.width > 0 && v.height > 0);
   useEffect(() => {
     const request = session.navigation, handle = body.current;
-    if (!request || !handle || request.token === navigationToken.current) return;
+    if (!request || !handle || !viewportReady || request.token === navigationToken.current) return;
     navigationToken.current = request.token;
     if (!manifest.pages.some(p => p.id === request.page)) { toast.show({ kind: 'error', message: '引用的页面已删除或尚未同步。' }); return; }
     const region = request.rect ?? manifest.regions.find(r => r.id === request.region);
+    if (region && compact) setSidebar(false);
     revealPage(request.page, region, !!region);
   });
 
@@ -1228,6 +1344,7 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
 
   // ---------- keyboard ----------
   const onKeyDown = (event: React.KeyboardEvent) => {
+    if (practiceDialog) return;
     if (resolving) { event.preventDefault(); event.stopPropagation(); return; }
     const element = event.target as HTMLElement;
     if (isImeComposing(event) || element.closest('input, textarea, select, [contenteditable=true]')) return;
@@ -1340,6 +1457,9 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
   const hasPdfSource = !!manifest.pdf;
   const sidebarVisible = sidebar && !focus;
   const sidebarTab: SidebarTab = (!paged && tab === 'pages') ? 'bookmarks' : (!hasOutline && tab === 'outline') ? (paged ? 'pages' : 'bookmarks') : tab;
+  useEffect(() => {
+    if (sidebarVisible && sidebarTab === 'bookmarks') return host.onPracticeSummaryChange?.(rerender);
+  }, [host, session, sidebarVisible, sidebarTab]);
   const closeSidebar = (remember = false) => {
     setSidebar(false);
     if (remember) store.update({ sidebar: paged ? { pages: false } : { canvas: false } });
@@ -1377,6 +1497,7 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
     copyCurrentPageText: () => { if (pdf && currentPage?.pdfPage) copyPageText(currentPage); },
     selectCurrentPageText: () => window.requestAnimationFrame(() => { if (pdf && currentPage?.pdfPage) showPageText(currentPage, topRightAnchor.current); }),
     bookmarkCurrentView: () => { if (!paged) bookmarkView(); },
+    openPracticeForDocument, markSelectionForPractice,
   };
   useEffect(() => host.connect({
     rebuildScenes: () => actionsRef.current?.rebuildScenes?.() ?? Promise.resolve(),
@@ -1394,6 +1515,8 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
     copyCurrentPageText: () => actionsRef.current?.copyCurrentPageText(),
     selectCurrentPageText: () => actionsRef.current?.selectCurrentPageText(),
     bookmarkCurrentView: () => actionsRef.current?.bookmarkCurrentView(),
+    openPracticeForDocument: () => actionsRef.current?.openPracticeForDocument?.(),
+    markSelectionForPractice: () => actionsRef.current?.markSelectionForPractice?.(),
   }), [host]);
 
   const saveFailed = !session.conflictPath && session.saveState === 'failed';
@@ -1469,6 +1592,8 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
             onMenu={(id, anchor) => { setTarget(id); pop.set({ id: 'page-menu', anchor }); }}/>}
           {hasOutline && sidebarTab === 'outline' && pdf && <OutlineList pdf={pdf} pages={manifest.pages} currentPdfPage={currentPage?.pdfPage} onSelect={goToPage} onDragLink={dragLink}/>}
           {sidebarTab === 'bookmarks' && <BookmarkList regions={manifest.regions} pageNumber={id => paged ? indexOf(id) + 1 : 0} onOpen={openRegion}
+            practice={host.practiceSummaryForDocument?.(manifest.id)} onPractice={host.openPractice && openPracticeForDocument}
+            onEditPractice={isPreview ? undefined : editRegionPractice}
             onMenu={(region, anchor) => { setTarget(region.id); pop.set({ id: 'bookmark-menu', anchor }); }} onSaveView={paged ? undefined : bookmarkView}
             onAdd={() => { setReading(false); setMarquee({ shape: 'rect', purpose: 'bookmark' }); if (compact) setSidebar(false); }}
             renaming={renaming} onRename={renameRegion} onDragLink={dragLink}/>}
@@ -1508,6 +1633,7 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
           {ruler && !reading && <RulerOverlay ruler={ruler} liveRef={liveRuler} onChange={setRuler} onClose={() => setRuler(null)}/>}
           {zoomWindowOpen && !reading && body.current && <ZoomBoxOverlay views={views} box={zoomBox} liveRef={liveZoomBox} syncRef={zoomBoxSyncRef} onLiveMove={() => zoomPaintRef.current?.()} autoAdvance={zoomAutoAdvance} onChange={setZoomBox} onStep={stepZoomBox}/>}
           {selection && !selection.busy && !marquee && !reading && !editingCard && <SelectionBar views={views} selection={selection}
+            onPractice={markSelectionForPractice}
             onDuplicate={selectionActions.duplicate} onToggleTape={selection.hasTape ? toggleSelectedTapes : undefined} onRemove={selectionActions.remove} onScratch={selectionActions.toScratch}
             onLayers={anchor => pop.toggle('selection-layers', anchor)}
             onColor={anchor => pop.toggle('selection-color', anchor)}
@@ -1564,6 +1690,7 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
         </div>
       </div>
       {resolving && <div className="ink-cover" role="status"><span className="ink-spinner"/>正在保存独立副本…</div>}
+      {practiceDialog && <PracticeDialog {...practiceDialog}/>}
 
       {pop.open === 'insert' && <Popover anchor={pop.anchor} onClose={pop.close} label="插入与排版" align="end" className="ink-toolbox-popover">
         <div className="ink-popover-title">插入与排版</div>
@@ -1574,6 +1701,7 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
           { icon: 'image', label: '插入图片', hint: 'I · 从本地选择图片', onSelect: chooseImage },
           !reading && !!pdf && { icon: 'capture', label: 'PDF 摘录', hint: 'C · 框选 PDF 内容放入草稿纸', checked: tool === 'capture', onSelect: () => setTool('capture') },
           { heading: '排版与学习' },
+          !!host.openPractice && { icon: 'rotate', label: '重练本笔记题目', onSelect: openPracticeForDocument },
           { icon: 'space', label: '插空工具', hint: 'K · 向下拖动插入空白，向上收起空隙', checked: tool === 'space', onSelect: () => setTool('space') },
           { icon: 'tape', label: '遮挡胶带', hint: 'A · 遮盖答案或公式，轻点揭开自测', checked: tool === 'tape', onSelect: () => setTool('tape') },
           { heading: '联动笔记' },
@@ -1623,12 +1751,12 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
           { icon: 'page', label: '当前页 PDF', hint: `第 ${currentIndex + 1} 页`, onSelect: () => run(() => exportDocument('pdf', 'page')) },
           { icon: 'image', label: '当前页图片', hint: 'PNG', onSelect: () => run(() => exportDocument('png', 'page')) },
           'separator',
-          { icon: 'package', label: '可编辑备份', hint: '.inkpack，可恢复编辑（含草稿纸与原 PDF）', onSelect: () => run(() => exportDocument('package')) },
+          { icon: 'package', label: '可编辑备份', hint: '.inkpack，含草稿纸、原 PDF 和重练记录', onSelect: () => run(() => exportDocument('package')) },
         ] : [
           { icon: 'pdf', label: 'PDF', hint: '整张画布的全部内容', onSelect: () => run(() => exportDocument('pdf')) },
           { icon: 'image', label: '图片', hint: 'PNG，透明背景', onSelect: () => run(() => exportDocument('png')) },
           'separator',
-          { icon: 'package', label: '可编辑备份', hint: '.inkpack，可恢复编辑（含草稿纸）', onSelect: () => run(() => exportDocument('package')) },
+          { icon: 'package', label: '可编辑备份', hint: '.inkpack，含草稿纸和重练记录', onSelect: () => run(() => exportDocument('package')) },
         ]}/>
         <p className="ink-popover-note">文件保存在库内「{prefs.exportFolder}」文件夹。</p>
       </Popover>}
@@ -1638,6 +1766,10 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
         { icon: 'link', label: '复制链接', hint: '粘贴到笔记中，点击即可跳转', onSelect: () => copyLink({ page: menuRegion.pageId, region: menuRegion.id }) },
         { icon: 'embed', label: '复制嵌入代码', hint: '在 Markdown 中显示这块区域的预览', onSelect: () => copyLink({ page: menuRegion.pageId, region: menuRegion.id, embed: true }) },
         { icon: 'pen', label: '重命名', onSelect: () => setRenaming(menuRegion.id) },
+        !!menuRegion.practice && { icon: 'unlink', label: '移除重练', hint: '保留书签和原笔迹', onSelect: () => {
+          session.editLayout(() => { delete menuRegion.practice; });
+          run(() => session.save());
+        } },
         'separator',
         { icon: 'trash', label: '删除书签', danger: true, onSelect: () => session.editLayout(() => { manifest.regions = manifest.regions.filter(r => r.id !== menuRegion.id); }) },
       ]}/></Popover>}
@@ -1727,7 +1859,8 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
   </LayerContext.Provider>;
 }
 
-function SelectionBar({ views, selection, onDuplicate, onToggleTape, onRemove, onScratch, onLayers, onColor, onBindParagraph, onMore, onSource }: {
+function SelectionBar({ views, selection, onDuplicate, onToggleTape, onRemove, onScratch, onLayers, onColor, onBindParagraph, onMore, onSource, onPractice }: {
+  onPractice: () => void;
   views: ViewStore; selection: SelectionInfo; onDuplicate: () => void; onToggleTape?: () => void; onRemove: () => void; onScratch: () => void;
   onLayers: (anchor: HTMLElement) => void; onColor: (anchor: HTMLElement) => void; onBindParagraph?: (anchor: HTMLElement) => void; onMore: (anchor: HTMLElement) => void; onSource?: () => void;
 }) {
@@ -1759,6 +1892,7 @@ function SelectionBar({ views, selection, onDuplicate, onToggleTape, onRemove, o
   };
   return <div ref={bar} className="ink-selection-bar" role="toolbar" aria-label={`已选中 ${selection.ids.length} 个对象`} onKeyDown={onToolbarKeyDown} style={{ left: Math.max(half + 8, Math.min(x, width - half - 8)), top: Math.max(8, y) }}>
     <IconButton icon="duplicate" label="复制一份" onClick={onDuplicate}/>
+    <button type="button" onClick={onPractice}>重练</button>
     <IconButton icon="drop" label="颜色与样式" onClick={event => onColor(event.currentTarget)}/>
     <IconButton icon="layers" label="图层顺序" onClick={event => onLayers(event.currentTarget)}/>
     <IconButton icon="scratch" label="复制到草稿纸" onClick={onScratch}/>

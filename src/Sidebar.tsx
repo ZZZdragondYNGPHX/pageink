@@ -103,7 +103,12 @@ export function PageList({ session, pdf, current, onSelect, onMenu, onAdd, onOpe
   </div></>;
 }
 
-export function BookmarkList({ regions, pageNumber, onOpen, onMenu, onAdd, onSaveView, renaming, onRename, onDragLink }: {
+const maskLabels = { cutoff: '从这里重做', tapes: '胶带遮挡', full: '整区重做' };
+
+export function BookmarkList({ regions, pageNumber, onOpen, onMenu, onAdd, onSaveView, renaming, onRename, onDragLink, practice, onPractice, onEditPractice }: {
+  practice?: { total: number; due: number };
+  onPractice?: () => void;
+  onEditPractice?: (region: Region) => void;
   regions: readonly Region[]; pageNumber: (pageId: string) => number; onOpen: (region: Region) => void; onMenu: (region: Region, anchor: HTMLElement) => void; onAdd: () => void;
   onSaveView?: () => void;
   renaming: string | null; onRename: (region: Region, title: string | null) => void;
@@ -111,6 +116,9 @@ export function BookmarkList({ regions, pageNumber, onOpen, onMenu, onAdd, onSav
 }) {
   const composing = useRef(false);
   return <div className="ink-bookmarks">
+    {!!practice?.total && onPractice && <button type="button" className="ink-sidebar-action ink-bookmark-summary" onClick={onPractice}>
+      <InkIcon name="rotate"/>重练本笔记（{practice.total} 题）<small>{practice.due ? `${practice.due} 题到期` : '今日已完成'}</small>
+    </button>}
     {onSaveView && <button type="button" className="ink-sidebar-action" onClick={onSaveView}><InkIcon name="plus"/>保存当前视野</button>}
     <button type="button" className="ink-sidebar-action" onClick={onAdd}><InkIcon name="capture"/>框选区域加书签</button>
     {regions.length === 0 && <div className="ink-empty"><InkIcon name="bookmark"/><strong>{onSaveView ? '让想法有迹可循' : '把重点留在手边'}</strong><p>{onSaveView ? '保存画布上的一处视野，下次一点就能回到这里。' : '框住题目、笔记或图表，添加书签后随时跳回。'}</p></div>}
@@ -129,6 +137,10 @@ export function BookmarkList({ regions, pageNumber, onOpen, onMenu, onAdd, onSav
         <InkIcon name="bookmark"/><span className="ink-bookmark-title">{region.title || '未命名书签'}</span>{pageNumber(region.pageId) > 0 && <small>第 {pageNumber(region.pageId)} 页</small>}
       </button>}
       <IconButton icon="more" label={`${region.title} 的操作`} className="ink-row-more" onClick={event => onMenu(region, event.currentTarget)}/>
+      {onEditPractice && renaming !== region.id && <div className="ink-bookmark-practice">
+        {region.practice && <span className="ink-backlink-badge">{maskLabels[region.practice.maskMode]} · {region.practice.concepts?.length ?? 0} 个知识点</span>}
+        <button type="button" onClick={() => onEditPractice(region)}>{region.practice ? '调整重练' : '设为重练'}</button>
+      </div>}
     </div>)}
   </div>;
 }

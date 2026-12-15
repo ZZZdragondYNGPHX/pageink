@@ -1,4 +1,5 @@
 import type { PageTemplate } from './model';
+import { normalizeRetention } from './review-model';
 
 export type ToolId = 'pen' | 'highlighter' | 'eraser' | 'lasso' | 'select' | 'hand' | 'space' | 'tape' | 'text' | 'shape' | 'capture';
 export type ShapeKind = 'rectangle' | 'ellipse' | 'diamond' | 'line' | 'arrow';
@@ -21,6 +22,7 @@ export interface Preferences {
   eraser: { mode: 'partial' | 'stroke'; size: number; highlighterOnly: boolean; autoReturn: boolean };
   lasso: { filter: LassoFilter };
   tape: { color: string; height: number };
+  review: { desiredRetention: number; blindMode: boolean; saveAttemptByDefault: boolean };
   shape: { kind: ShapeKind; color: string; width: number; strokeStyle: ShapeStrokeStyle; fillColor: string };
   text: { color: string; size: number };
   capture: { shape: 'rect' | 'lasso'; annotations: boolean };
@@ -65,6 +67,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   eraser: { mode: 'partial', size: 12, highlighterOnly: false, autoReturn: false },
   lasso: { filter: 'all' },
   tape: { color: TAPE_COLORS[0], height: 28 },
+  review: { desiredRetention: 0.9, blindMode: true, saveAttemptByDefault: true },
   shape: { kind: 'rectangle', color: PEN_COLORS[1], width: 2, strokeStyle: 'solid', fillColor: 'transparent' },
   text: { color: PEN_COLORS[0], size: 20 },
   capture: { shape: 'rect', annotations: false },
@@ -87,6 +90,15 @@ export const DEFAULT_PREFERENCES: Preferences = {
 const TOOLS: readonly ToolId[] = ['pen', 'highlighter', 'eraser', 'lasso', 'select', 'hand', 'space', 'tape', 'text', 'shape', 'capture'];
 const isColor = (value: unknown): value is string => typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value);
 const isNumber = (value: unknown, min: number, max: number): value is number => typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
+
+function normalizeReview(review: Partial<Preferences['review']>): Preferences['review'] {
+  const defaults = DEFAULT_PREFERENCES.review;
+  return {
+    desiredRetention: normalizeRetention(review.desiredRetention),
+    blindMode: typeof review.blindMode === 'boolean' ? review.blindMode : defaults.blindMode,
+    saveAttemptByDefault: typeof review.saveAttemptByDefault === 'boolean' ? review.saveAttemptByDefault : defaults.saveAttemptByDefault,
+  };
+}
 
 /** Accepts stored data from any earlier version; unknown or invalid values fall back to defaults. */
 export function normalizePreferences(raw: unknown): Preferences {
@@ -138,6 +150,7 @@ export function normalizePreferences(raw: unknown): Preferences {
     },
     lasso: { filter: pick(lasso.filter, d.lasso.filter, v => v === 'all' || v === 'ink' || v === 'highlighter') },
     tape: { color: pick(tape.color, d.tape.color, isColor), height: pick(tape.height, d.tape.height, v => isNumber(v, 14, 120)) },
+    review: normalizeReview(record(value.review)),
     shape: {
       kind: pick(shape.kind, d.shape.kind, v => ['rectangle', 'ellipse', 'diamond', 'line', 'arrow'].includes(v as string)),
       color: pick(shape.color, d.shape.color, isColor),
@@ -181,6 +194,7 @@ export class PreferenceStore {
       next[key] = (part && typeof part === 'object' && !Array.isArray(part) ? { ...this.value[key] as object, ...part } : part) as Preferences[K];
     };
     for (const key of Object.keys(patch) as (keyof Preferences)[]) merge(key);
+    if (patch.review) next.review = normalizeReview(next.review);
     this.value = next;
     for (const listener of this.listeners) listener();
     window.clearTimeout(this.timer); this.timer = window.setTimeout(() => void this.persist(this.value), 400);

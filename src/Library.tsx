@@ -5,6 +5,8 @@ import { isImeComposing, LayerContext, Popover, Segmented, useAnchor } from './u
 import type { LibrarySearchState, NoteTarget } from './library-search';
 
 export interface LibraryHost {
+  practiceStats?(signal?: AbortSignal): Promise<{ total: number; due: number }>;
+  openPractice?(mode?: 'due' | 'blind'): Promise<void>;
   list(signal: AbortSignal): Promise<NoteEntry[]>;
   subscribe(listener: () => void): () => void;
   open(path: string, target?: NoteTarget, destination?: "tab" | "split"): Promise<void>;
@@ -38,6 +40,8 @@ export function Library({ host, folder, onFolder, initialSearch, display, onDisp
   const folders = host.folders(folder);
   const breadcrumbs = folder === '/' ? [] : folder.split('/').map((name, i, parts) => ({ name, path: parts.slice(0, i + 1).join('/') }));
   const [entries, setEntries] = useState<NoteEntry[]>([]), [loading, setLoading] = useState(true);
+  const [practice, setPractice] = useState<{ total: number; due: number }>();
+  const [practiceError, setPracticeError] = useState('');
   const [listError, setListError] = useState(''), [searchError, setSearchError] = useState('');
   const [actionError, setActionError] = useState<{ message: string; retry: () => Promise<void> } | null>(null);
   const [query, setQuery] = useState(''), [searchQuery, setSearchQuery] = useState(''), [filter, setFilter] = useState<NoteFilter>('all');
@@ -52,6 +56,9 @@ export function Library({ host, folder, onFolder, initialSearch, display, onDisp
     let controller: AbortController | undefined, timer: number | undefined;
     const refresh = async () => {
       controller?.abort(); const task = new AbortController(); controller = task;
+      void host.practiceStats?.(task.signal).then(stats => {
+        if (!task.signal.aborted) { setPractice(stats); setPracticeError(''); }
+      }).catch(error => { if (!task.signal.aborted) setPracticeError((error as Error).message); });
       try { const next = await host.list(task.signal); if (!task.signal.aborted) { setEntries(next); setListError(''); } }
       catch (e) { if (!task.signal.aborted) setListError((e as Error).message); }
       finally { if (!task.signal.aborted) setLoading(false); }
@@ -100,6 +107,11 @@ export function Library({ host, folder, onFolder, initialSearch, display, onDisp
         {breadcrumbs.map(item => <React.Fragment key={item.path}><InkIcon name="right"/><button type="button" aria-current={item.path === folder ? 'location' : undefined} onClick={() => void action('folder', () => onFolder(item.path))}>{item.name}</button></React.Fragment>)}
       </nav>
       <div className="ink-library-actions">
+        {host.openPractice && !!practice?.total && <button type="button" className="ink-library-practice" disabled={!!pending}
+          onClick={() => void action('practice', () => host.openPractice!(practice.due ? 'due' : 'blind'))}>
+          <InkIcon name="rotate"/>{practice.due ? '今日重练' : '手写重练'}
+          {practice.due > 0 && <span aria-label={`${practice.due} 题到期`}>{practice.due}</span>}
+        </button>}
         <Segmented label="浏览方式" value={display} options={[{ value: 'grid', label: '缩略图', icon: 'grid' }, { value: 'list', label: '列表', icon: 'list' }]} onChange={onDisplay}/>
         <button type="button" className="ink-create-button" aria-expanded={pop.open === 'create'} disabled={!!pending} onClick={event => pop.toggle('create', event.currentTarget)}><InkIcon name="plus"/><span>新建</span></button>
       </div>
@@ -125,6 +137,7 @@ export function Library({ host, folder, onFolder, initialSearch, display, onDisp
       <span role="status" aria-live="polite">{loading ? '正在读取…' : running ? `已搜索 ${currentSearch ? searchState.done : 0}/${candidates.length} · 找到 ${matches.length} 个文件` : `${matches.length} 个文件${searching && searchStatus === 'canceled' ? ' · 已停止，结果不完整' : ''}`}</span>
       {searching && <button type="button" onClick={() => { if (running) { searchTask.current?.abort(); setSearchStatus('canceled'); } else setSearchRetry(n => n + 1); }}>{running ? '停止搜索' : '重新搜索'}</button>}
     </div>
+    {practiceError && <div className="ink-library-error" role="alert"><span>无法读取重练进度：{practiceError}</span><button type="button" onClick={() => setRetry(n => n + 1)}>重试</button></div>}
     {listError && <div className="ink-library-error" role="alert"><InkIcon name="warning"/><span>{listError}</span><button type="button" onClick={() => { setLoading(true); setRetry(n => n + 1); }}>重新读取</button></div>}
     {actionError && <div className="ink-library-error" role="alert"><InkIcon name="warning"/><span>{actionError.message}</span><button type="button" onClick={() => void actionError.retry()}>再试一次</button><IconButton icon="close" label="关闭错误提示" onClick={() => setActionError(null)}/></div>}
     {searchError && <div className="ink-library-error" role="alert"><span>{searchError}</span><button type="button" onClick={() => setSearchRetry(n => n + 1)}>重试搜索</button></div>}

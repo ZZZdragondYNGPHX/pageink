@@ -1,4 +1,5 @@
 import { Element, Manifest } from './model';
+import { sameElementRevision } from './element-snapshot';
 export type Layout = Pick<Manifest, 'pages' | 'regions'>;
 interface Part { surface: string; start: number; before: readonly Element[]; after: readonly Element[] }
 interface Step { parts: Part[]; beforeLayout?: Layout; afterLayout?: Layout }
@@ -18,7 +19,7 @@ export class History {
     const parts: Part[] = [];
     for (const { surface, before, after } of changes) {
       let start = 0, tail = 0;
-      while (start < Math.min(before.length, after.length) && (before[start] === after[start] || before[start].id === after[start].id && before[start].version === after[start].version)) start++;
+      while (start < Math.min(before.length, after.length) && sameElementRevision(before[start], after[start])) start++;
       if (start === before.length && start === after.length) continue;
       while (tail < Math.min(before.length, after.length) - start && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail++;
       parts.push({ surface, start, before: before.slice(start, before.length - tail), after: after.slice(start, after.length - tail) });
@@ -28,7 +29,24 @@ export class History {
     this.undoStack.push({ parts, beforeLayout, afterLayout }); this.redoStack = []; this.rev++; this.trim();
   }
   layout(beforeLayout: Layout, afterLayout: Layout) { this.undoStack.push({ parts: [], beforeLayout, afterLayout }); this.redoStack = []; this.rev++; this.trim(); }
-  remapElements(transform: (element: Element) => Element): void {
+  /** Layout-only steps can bring back pages whose elements are now only on disk. */
+  references() {
+    const surfaces = new Set<string>();
+    let maxVersion = 0;
+    for (const step of [...this.undoStack, ...this.redoStack]) {
+      for (const layout of [step.beforeLayout, step.afterLayout]) {
+        if (layout) for (const page of layout.pages) surfaces.add(page.id);
+      }
+      for (const part of step.parts) {
+        surfaces.add(part.surface);
+        for (const elements of [part.before, part.after]) {
+          for (const element of elements) maxVersion = Math.max(maxVersion, element.version);
+        }
+      }
+    }
+    return { surfaces, maxVersion };
+  }
+  remapElements(transform: (element: Element) => Element, remapLayout?: (layout: Layout) => void): void {
     const remap = (elements: readonly Element[]) => {
       let updated: Element[] | undefined;
       for (let i = 0; i < elements.length; i++) {
@@ -37,8 +55,12 @@ export class History {
       }
       return updated ?? elements;
     };
-    for (const step of [...this.undoStack, ...this.redoStack]) for (const part of step.parts) {
-      part.before = remap(part.before); part.after = remap(part.after);
+    for (const step of [...this.undoStack, ...this.redoStack]) {
+      if (step.beforeLayout) remapLayout?.(step.beforeLayout);
+      if (step.afterLayout) remapLayout?.(step.afterLayout);
+      for (const part of step.parts) {
+        part.before = remap(part.before); part.after = remap(part.after);
+      }
     }
     for (const [surface, elements] of this.heads) {
       const updated = remap(elements);

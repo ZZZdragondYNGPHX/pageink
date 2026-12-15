@@ -2,6 +2,7 @@ import type { BinaryFiles } from '@excalidraw/excalidraw/types';
 import type { Element, MutableElement } from './model';
 import { uid } from './model';
 import { snapshotElement } from './element-snapshot';
+import { stripReviewFromElements } from './review-model';
 
 export interface ClipboardPayload {
   token: string;
@@ -33,12 +34,13 @@ export function copyInkClipboard(elements: readonly Element[], allFiles: BinaryF
 
 /**
  * Return elements safe to insert into `targetSessionId`.
- * Same-session paste keeps all references; cross-session paste strips document-private asset references
+ * All pastes detach review identity. Only cross-session paste strips document-private asset references
  * (paragraph snapshots, ink-card archives, paragraph anchors) so the target document stays self-contained and valid.
  */
 export function prepareClipboardForSession(payload: ClipboardPayload, targetSessionId: string): Element[] {
-  if (payload.sourceSessionId && payload.sourceSessionId === targetSessionId) return payload.elements;
-  return payload.elements.map(e => {
+  const elements = stripReviewFromElements(payload.elements);
+  if (payload.sourceSessionId && payload.sourceSessionId === targetSessionId) return elements;
+  return elements.map(e => {
     if (!e.customData || (!e.customData.pageinkText && !e.customData.pageinkCard && !e.customData.pageinkAnchor)) return e;
     const copy = structuredClone(e) as MutableElement;
     if (copy.customData) {

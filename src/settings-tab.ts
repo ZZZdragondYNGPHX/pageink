@@ -57,6 +57,22 @@ export class PageInkSettingTab extends PluginSettingTab {
         { name: '分页笔记夜间护眼纸面', render: setting => { setting.addToggle(toggle => toggle.setValue(prefs.get().nightPaper)
           .onChange(nightPaper => prefs.update({ nightPaper }))); } },
       ] },
+      { type: 'group', heading: '手写重练与复习', items: [
+        { name: '目标记忆保持率', desc: '范围为 75%–97%，默认 90%。保持率越高，复习越频繁。', render: setting => {
+          setting.addSlider(slider => {
+            slider.getValuePretty = () => `${slider.getValue()}%`;
+            slider.setLimits(75, 97, 1).setValue(Math.round(prefs.get().review.desiredRetention * 100)).setDynamicTooltip()
+              .onChange(next => prefs.update({ review: { desiredRetention: next / 100 } }));
+          });
+        } },
+        { name: '默认开启跨笔记知识点盲练', desc: '盲练时隐藏来源笔记名和知识点提示，揭晓后再显示。', render: setting => {
+          setting.addToggle(toggle => toggle.setValue(prefs.get().review.blindMode).onChange(blindMode => prefs.update({ review: { blindMode } })));
+        } },
+        { name: '默认保存每次手写默写笔迹', desc: '用于揭晓后的叠层对照和历次作答回看。', render: setting => {
+          setting.addToggle(toggle => toggle.setValue(prefs.get().review.saveAttemptByDefault)
+            .onChange(saveAttemptByDefault => prefs.update({ review: { saveAttemptByDefault } })));
+        } },
+      ] },
       { type: 'group', heading: '嵌入与导出', items: [
         { name: '嵌入预览默认最大宽度', render: setting => { setting.addSlider(slider => slider.setLimits(240, 1200, 20)
           .setValue(prefs.get().embedMaxWidth).setDynamicTooltip().onChange(embedMaxWidth => prefs.update({ embedMaxWidth }))); } },

@@ -1,10 +1,20 @@
 import type { Radians } from '@excalidraw/math';
-import { Element, uid } from './model';
+import { Element, uid, type Rect } from './model';
 import type { ScenePoint } from './geometry';
 
 /** Returns true when an element is a study recall occlusion tape. */
 export function isTapeElement(e: Element): boolean {
   return !e.isDeleted && e.type === 'rectangle' && e.customData?.inkTape?.version === 1;
+}
+
+/** Require positive overlap on both rectangles' axes. A rotated bounding box can cover an empty corner. */
+export function tapeIntersectsRect(e: Element, rect: Rect): boolean {
+  if (!isTapeElement(e) || !(e.width > 0 && e.height > 0) || ![e.x, e.y, e.width, e.height, e.angle].every(Number.isFinite)) return false;
+  const w = e.width / 2, h = e.height / 2, rw = rect.width / 2, rh = rect.height / 2;
+  const dx = e.x + w - (rect.x + rw), dy = e.y + h - (rect.y + rh);
+  const cos = Math.cos(e.angle), sin = Math.sin(e.angle), c = Math.abs(cos), s = Math.abs(sin);
+  return Math.abs(dx) < rw + c * w + s * h && Math.abs(dy) < rh + s * w + c * h &&
+    Math.abs(dx * cos + dy * sin) < w + c * rw + s * rh && Math.abs(dy * cos - dx * sin) < h + s * rw + c * rh;
 }
 
 /** Returns true when a study tape is currently peeled open to peek underneath. */

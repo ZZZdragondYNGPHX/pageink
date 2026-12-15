@@ -72,11 +72,11 @@ for (const statement of ts.createSourceFile(mainPath, mainSource, ts.ScriptTarge
   mainStubs.set(statement.moduleSpecifier.text, (clause.name ? 'export default class {};' : '') + names.map(name => `export class ${name} {}`).join(''));
 }
 const hostBundle = await (await import('esbuild')).build({
-  stdin: { contents: `export { registerInkEmbeds } from './src/embed-host'; export { BoardSources, WHOLE_PAGE_REGION } from './src/cards-host'; export { LibrarySources } from './src/library-search-host'; export { default as DrawingPlugin, DrawingView } from './src/main'; export { Session } from './src/session'; export { DocumentStore, Conflict } from './src/storage'; export { TFile, TFolder, MarkdownView } from 'obsidian'; export { renderCalls, selections, notices } from 'host-test-state';`, resolveDir: (await import('node:url')).fileURLToPath(new URL('..', import.meta.url)) },
+  stdin: { contents: `export { registerInkEmbeds } from './src/embed-host'; export { BoardSources, WHOLE_PAGE_REGION } from './src/cards-host'; export { LibrarySources } from './src/library-search-host'; export { default as DrawingPlugin, DrawingView, PracticeView } from './src/main'; export { Session } from './src/session'; export { ReviewStore } from './src/review-store'; export { DocumentStore, Conflict } from './src/storage'; export { TFile, TFolder, MarkdownView } from 'obsidian'; export { renderCalls, selections, notices } from 'host-test-state';`, resolveDir: (await import('node:url')).fileURLToPath(new URL('..', import.meta.url)) },
   bundle: true, write: false, format: 'esm', platform: 'node', target: 'es2022',
   plugins: [{ name: 'host-public-api-double', setup(builder) {
-    builder.onLoad({ filter: /\/src\/main\.tsx$/ }, () => ({ loader: 'tsx', contents: mainSource + '\nexport { DrawingView };', resolveDir: mainPath.slice(0, mainPath.lastIndexOf('/')) }));
-    builder.onResolve({ filter: /.*/ }, args => args.importer === mainPath && mainStubs.has(args.path) && args.path !== 'obsidian' && !/^\.\/(storage|model|session|notes)$/.test(args.path)
+    builder.onLoad({ filter: /\/src\/main\.tsx$/ }, () => ({ loader: 'tsx', contents: mainSource + '\nexport { DrawingView, PracticeView };', resolveDir: mainPath.slice(0, mainPath.lastIndexOf('/')) }));
+    builder.onResolve({ filter: /.*/ }, args => args.importer === mainPath && mainStubs.has(args.path) && args.path !== 'obsidian' && !/^\.\/(storage|model|session|notes|review-fsrs|review-store|review-model|preview)$/.test(args.path)
       ? { path: args.path, namespace: 'host-main-stub' } : undefined);
     builder.onLoad({ filter: /.*/, namespace: 'host-main-stub' }, args => ({ loader: 'js', contents: mainStubs.get(args.path)! }));
     builder.onResolve({ filter: /^(obsidian|host-test-state)$/ }, args => ({ path: args.path, namespace: 'host-test' }));
@@ -84,9 +84,18 @@ const hostBundle = await (await import('esbuild')).build({
     builder.onResolve({ filter: /\/pdf$/ }, () => ({ path: 'pdf', namespace: 'host-test' }));
     builder.onResolve({ filter: /\/mixed-host$/ }, () => ({ path: 'mixed-host', namespace: 'host-test' }));
     builder.onLoad({ filter: /.*/, namespace: 'host-test' }, args => ({ loader: 'js', contents: {
-      obsidian: `import {notices} from 'host-test-state'; export class App {} export class Plugin {} export class FileView {} export class WorkspaceLeaf {} export class TFile {} export class TFolder {} export class MarkdownView {} export class Notice { constructor(message) { notices.push(message); } } export class Modal {} export class FuzzySuggestModal {} export class Menu {} export const normalizePath = path => path; export const setIcon = () => {}; export const parseLinktext = path => ({path}); export class MarkdownRenderChild { constructor(el) { this.containerEl = el; } register() {} registerEvent() {} }`,
+      obsidian: `import {notices} from 'host-test-state'; export class App {} export class Plugin {} export class ItemView {} export class FileView extends ItemView {} export class WorkspaceLeaf {} export class TFile {} export class TFolder {} export class MarkdownView {} export class Notice { constructor(message) { notices.push(message); } }
+        export class Modal {
+          constructor(app) { this.app = app; }
+          titleEl = { setText: text => { this.title = text; } };
+          buttons = {};
+          contentEl = { createEl: () => {}, createDiv: () => ({ createEl: (_, {text}) => this.buttons[text] = {} }) };
+          open() { this.app.onModal(this); }
+          close() { this.onClose(); }
+        }
+        export class FuzzySuggestModal {} export class Menu {} export const normalizePath = path => path; export const setIcon = () => {}; export const parseLinktext = path => ({path}); export class MarkdownRenderChild { constructor(el) { this.containerEl = el; } register() {} registerEvent() {} }`,
       'host-test-state': `export const renderCalls = []; export const selections = []; export const notices = [];`,
-      preview: `import {renderCalls} from 'host-test-state'; export async function renderArea(session, page, area) { renderCalls.push({page: page.id, area}); return { width: 100, height: 100, toDataURL() { return 'data:image/png;base64,cHJldmlldw=='; } }; }`,
+      preview: `import {renderCalls} from 'host-test-state'; export async function renderPracticeArea(session, page, area, scale, options) { renderCalls.push({page: page.id, area, scale, options, elements: await session.read(page.id)}); return {}; } export async function renderArea(session, page, area) { renderCalls.push({page: page.id, area}); return { width: 100, height: 100, toDataURL() { return 'data:image/png;base64,cHJldmlldw=='; } }; }`,
       pdf: `export class PdfService { static open() { throw Error('Unexpected PDF rendering'); } }`,
       'mixed-host': `import {selections} from 'host-test-state'; export class Choice { constructor(app, label, items, display, resolve) { this.items = items; this.resolve = resolve; selections.push(items.map(display)); } open() { this.resolve(this.items.find(item => item.region === '__page__') ?? this.items[0]); } }`,
     }[args.path]! }));
@@ -111,6 +120,85 @@ class HostMemory implements FileIO {
 }
 
 const hostFile = (path: string) => Object.assign(new HostFile(), { path, extension: path.split('.').pop()!, basename: path.replace(/\.[^.]+$/, ''), name: path.split('/').pop()! });
+
+test('practice host reads a single live or stored page, rates independently and backs up only this note', async () => {
+  const { newManifest, newPage, uid } = await import('../src/model');
+  const { ReviewStore } = await import('../src/review-store');
+  const { createTapeElement } = await import('../src/tape');
+  const io = new HostMemory(), file = hostFile('练习.inknote'), manifest = newManifest('练习', 'pages');
+  const pageId = manifest.pages[0].id, reviewId = uid(), tapeId = uid(), conceptPath = '数学.md';
+  manifest.pages.push(newPage());
+  manifest.regions.push({ id: uid(), pageId, title: '求导', x: 10, y: 20, width: 200, height: 120,
+    practice: { version: 1, reviewId, createdAt: 1, concepts: [conceptPath], maskMode: 'cutoff', cutoffY: 40 } });
+  const tape = createTapeElement(30, 80, 90, 16, '#444');
+  tape.customData!.inkReview = { version: 1, reviewId: tapeId, createdAt: 2, title: '胶带题', prompt: '填写结果' };
+  const store = new hostApi.DocumentStore(io, file.path, manifest);
+  await store.commit(new Map([[`${pageId}/000000`, [tape]]]));
+  const original = await io.read(file.path), reviewStore = new ReviewStore(io);
+  const plugin = Object.assign(Object.create(hostApi.DrawingPlugin.prototype), {
+    io, reviewStore, prefs: { get: () => ({ review: { desiredRetention: .85 } }) },
+    views: () => [], app: { vault: { getFiles: () => [file] } },
+  });
+  const arena: import('../src/practice-types').PracticeArenaHost = Object.assign(Object.create(hostApi.PracticeView.prototype), { plugin });
+  const signal = new AbortController().signal;
+  const { queue, stats, items } = await arena.loadSession({ mode: 'concept', conceptPath }, signal);
+  assert.equal(stats.global.total, 2);
+  assert.equal(items.find(item => item.reviewId === tapeId)?.title, '胶带题');
+  assert.deepEqual(queue.map(item => item.reviewId), [reviewId]);
+  assert.equal((await arena.loadSession({ mode: 'concept', conceptPath: '未关联.md' }, signal)).queue.length, 0);
+  await arena.renderCard(queue[0], { revealed: false, scale: 2 }, signal);
+  assert.equal(hostApi.renderCalls.at(-1).options.cutoffY, 40);
+  assert.deepEqual(hostApi.renderCalls.at(-1).elements, [tape]);
+  const session = new hostApi.Session(store);
+  session.flushers.set('body', () => assert.fail('practice must never flush the source'));
+  session.surfaces.set(pageId, [tape, stroke('live')]);
+  const view = Object.assign(Object.create(hostApi.DrawingView.prototype), { file, session, plugin });
+  plugin.views = () => [view];
+  await arena.renderCard(queue[0], { revealed: true, scale: 1 }, signal);
+  assert.equal(hostApi.renderCalls.at(-1).elements[1].id, 'live');
+  const { event, nextState } = await arena.recordRating({ item: queue[0], attemptId: uid(), rating: 4, saveAttempt: false });
+  assert.equal(event.retention, .85);
+  assert.equal(nextState.historyCount, 1);
+  assert.equal((await arena.undoRating(event.eventId, reviewId)).historyCount, 0);
+  await reviewStore.recordReview({ reviewId: tapeId, rating: 3 });
+  await reviewStore.recordReview({ reviewId: uid(), rating: 2 });
+  const backup = await view.exportReviewBackup(signal);
+  assert.deepEqual(new Set(backup.events.map((e: import('../src/review-model').ReviewEvent) => e.reviewId)), new Set([reviewId, tapeId]));
+  assert.equal(await io.read(file.path), original);
+});
+
+test('incomplete history requires an explicit body-only export and cancels on close or abort', async () => {
+  const { newManifest, uid } = await import('../src/model');
+  const { EVENTS_DIR } = await import('../src/review-store');
+  const { pack } = await import('../src/archive');
+  const { unzipSync } = await import('fflate');
+  const io = new HostMemory(), manifest = newManifest('导出', 'pages'), reviewId = uid();
+  manifest.regions.push({ id: uid(), pageId: manifest.pages[0].id, title: '概念', x: 3, y: 5, width: 122, height: 78,
+    practice: { version: 1, reviewId, createdAt: 1, maskMode: 'full' } });
+  const session = new hostApi.Session(new hostApi.DocumentStore(io, '导出.inknote', manifest));
+  const reviewStore = new hostApi.ReviewStore(io);
+  await reviewStore.recordReview({ reviewId, rating: 3 });
+  await io.write(EVENTS_DIR + '/sync.json', '{"version":');
+  const label = '仅导出正文（不含重练历史）';
+  for (const choice of ['取消', 'close', 'abort', label]) {
+    const task = new AbortController();
+    const app = { onModal(modal: { title: string; buttons: Record<string, { onclick(): void }>; close(): void }) {
+      assert.equal(modal.title, '重练记录无法导出');
+      assert.deepEqual(Object.keys(modal.buttons), ['取消', label]);
+      if (choice === 'close') modal.close();
+      else if (choice === 'abort') task.abort();
+      else modal.buttons[choice].onclick();
+    } };
+    const view = Object.assign(Object.create(hostApi.DrawingView.prototype), { session, plugin: { reviewStore }, app });
+    const result = view.exportReviewBackup(task.signal);
+    if (choice !== label) await assert.rejects(result, { name: 'AbortError' });
+    else {
+      const files = unzipSync(await pack(session, undefined, task.signal, { reviewBackup: await result }));
+      assert.ok(files['document.json']);
+      assert.ok(!Object.hasOwn(files, 'review.json'));
+    }
+  }
+});
 
 test('whole-page ink cards preserve complete raw backups, validate, reveal pages and report deletion', async () => {
   const { newManifest, newPage, pageRect } = await import('../src/model');
@@ -259,6 +347,137 @@ async function renameFixture(t: TestContext) {
   t.after(() => assert.equal(hostApi.notices.length, noticeCount, 'rename maintenance must not report a swallowed conflict'));
   return { io, file, page, a, b, plugin, rebuilds };
 }
+
+test('concept file and parent moves update live, closed, undo and redo paths without replacing review IDs', async t => {
+  const { newManifest, uid } = await import('../src/model');
+  const { createTapeElement } = await import('../src/tape');
+  const io = new HostMemory(), file = hostFile('active.inknote'), closed = hostFile('closed.inknote');
+  const original = 'Sources/math.md', renamed = 'Sources/calculus.md', moved = 'Renamed/calculus.md';
+  const unrelated = 'Sources2/math.md';
+  const createNote = async (path: string) => {
+    const m = newManifest(path, 'pages'), page = m.pages[0].id, regionId = uid(), tapeId = uid();
+    m.chunks['deleted-page/000000'] = 'missing-deleted-page.json';
+    const concepts = [original, unrelated, renamed];
+    m.regions.push({ id: uid(), pageId: page, title: '概念', x: 0, y: 0, width: 100, height: 80,
+      practice: { version: 1, reviewId: regionId, createdAt: 1, maskMode: 'tapes', concepts } });
+    const tape = createTapeElement(5, 10, 70, 20, '#fff');
+    tape.customData!.inkReview = { version: 1, reviewId: tapeId, createdAt: 2, concepts };
+    const retained = createTapeElement(8, 13, 80, 30, '#fff'), retainedId = uid();
+    retained.customData!.inkReview = { version: 1, reviewId: retainedId, createdAt: 3, concepts };
+    await new RenameStore(io, path, m).commit(new Map([[`${page}/000000`, [tape]], ['retained/000000', [retained]]]));
+    return { page, regionId, tapeId, retainedId };
+  };
+  const live = await createNote(file.path), stored = await createNote(closed.path);
+  const sessions = await Promise.all([0, 1].map(async () => new RenameSession(await RenameStore.open(io, file.path))));
+  t.after(() => { for (const session of sessions) window.clearTimeout(session.timer); });
+  for (const session of sessions) {
+    session.keepers.add(() => true);
+    const elements = await session.load(live.page);
+    const layout = structuredClone({ regions: session.manifest.regions, pages: session.manifest.pages });
+    for (const step of [0, 1]) {
+      const before = [{ ...elements[0], version: step, x: step }];
+      const after = [{ ...elements[0], version: step + 1, x: step + 1 }];
+      session.bodyHistory.pushMany([{ surface: live.page, before, after }], structuredClone(layout), structuredClone(layout));
+    }
+    session.bodyHistory.undo(); // Retain a step on each stack while paths move.
+  }
+  const plugin: Pick<import('../src/main').default, 'maintainPdfPath'> = Object.assign(Object.create(hostApi.DrawingPlugin.prototype), {
+    io, unsavedSessions: new Map(), views: () => sessions.map(session => ({ file, session })),
+    app: { vault: { getAbstractFileByPath: (path: string) => path === 'Renamed' ? new hostApi.TFolder() : undefined,
+      getFiles: () => [file, closed] } },
+  });
+  const check = (regions: import('../src/model').Region[], elements: readonly import('../src/model').Element[],
+    ids: typeof live, path: string) => {
+    assert.equal(regions[0].practice?.reviewId, ids.regionId);
+    assert.equal(elements[0].customData?.inkReview?.reviewId, ids.tapeId);
+    assert.deepEqual(regions[0].practice?.concepts, [path, unrelated]);
+    assert.deepEqual(elements[0].customData?.inkReview?.concepts, [path, unrelated]);
+  };
+  const noticeCount = hostApi.notices.length;
+  for (const [from, to, expected] of [[original, renamed, renamed], ['Sources', 'Renamed', moved]]) {
+    await plugin.maintainPdfPath(from, to);
+    assert.equal(hostApi.notices.length, noticeCount);
+    for (const [entry, ids] of [[file, live], [closed, stored]] as const) {
+      const disk = await RenameStore.open(io, entry.path);
+      check(disk.manifest.regions, await disk.readSurface(ids.page), ids, expected);
+      const retained = (await disk.readSurface('retained'))[0].customData?.inkReview;
+      assert.equal(retained?.reviewId, ids.retainedId);
+      assert.deepEqual(retained?.concepts, [expected, unrelated]);
+    }
+    for (const session of sessions) {
+      check(session.manifest.regions, session.surfaces.get(live.page)!, live, expected);
+      assert.ok(session.bodyHistory.canUndo && session.bodyHistory.canRedo);
+    }
+  }
+  for (const session of sessions) {
+    const history = session.bodyHistory;
+    for (const step of [history.undo(), history.redo(), history.redo(), history.undo()]) {
+      assert.ok(step?.layout);
+      check(step.layout.regions, step.elements, live, moved);
+    }
+  }
+});
+
+test('renaming a historical concept cannot hide an undo behind the current element version', async t => {
+  const { uid } = await import('../src/model');
+  const { createTapeElement } = await import('../src/tape');
+  const { io, file, page, a, plugin } = await renameFixture(t);
+  const original = 'Sources/math.md', renamed = 'Sources/calculus.md', other = 'Other/topic.md';
+  const tape = createTapeElement(4, 5, 88, 16, '#fff'), reviewId = uid();
+  const anchor = { version: 1 as const, reviewId, createdAt: 1, concepts: [original] };
+  tape.customData!.inkReview = anchor;
+  const initial = await a.load(page);
+  a.change(page, [...initial, tape]);
+  const current = { ...tape, version: tape.version + 1, x: 27,
+    customData: { ...tape.customData, inkReview: { ...anchor, concepts: [other] } } };
+  a.change(page, [...initial, current]);
+  await a.save();
+  await plugin.maintainPdfPath(original, renamed);
+  for (const [action, path, x] of [['undo', renamed, tape.x], ['redo', other, current.x]] as const) {
+    const step = a.bodyHistory[action]()!;
+    if (action === 'undo') assert.ok(step.elements[1].version > current.version);
+    a.change(page, step.elements, false);
+    assert.ok(a.dirty.has(`${page}/000000`));
+    await a.save();
+    const saved = (await (await RenameStore.open(io, file.path)).readSurface(page))[1];
+    assert.equal(saved.x, x);
+    assert.deepEqual(saved.customData?.inkReview, { ...anchor, concepts: [path] });
+  }
+});
+
+test('undoing a saved page deletion reloads renamed tape and region concepts from disk and layout history', async t => {
+  const { newPage, uid } = await import('../src/model');
+  const { createTapeElement } = await import('../src/tape');
+  const { io, file, a, plugin } = await renameFixture(t);
+  const page = newPage(), original = 'Sources/math.md', renamed = 'Renamed/math.md';
+  const tape = createTapeElement(6, 10, 70, 24, '#444');
+  const anchor = { version: 1 as const, reviewId: uid(), createdAt: 2, concepts: [original] };
+  tape.customData!.inkReview = anchor;
+  const practice = { ...anchor, reviewId: uid(), maskMode: 'full' as const };
+  a.keepers.clear();
+  a.editLayout(() => {
+    a.manifest.pages.push(page);
+    a.manifest.regions.push({ id: uid(), pageId: page.id, title: '概念', x: 3, y: 5, width: 122, height: 78, practice });
+  });
+  a.change(page.id, [tape], false);
+  await a.save();
+  a.editLayout(() => { a.manifest.pages.pop(); a.manifest.regions.pop(); });
+  await a.save();
+  assert.ok(!a.surfaces.has(page.id));
+  assert.ok(a.bodyHistory.references().surfaces.has(page.id));
+  await plugin.maintainPdfPath('Sources', 'Renamed');
+  assert.ok(!a.surfaces.has(page.id));
+  const undo = a.bodyHistory.undo()!;
+  assert.equal(undo.parts.length, 0);
+  Object.assign(a.manifest, structuredClone(undo.layout));
+  a.metadataChanged();
+  assert.equal(a.manifest.pages[1].id, page.id);
+  assert.deepEqual((await a.load(page.id))[0].customData?.inkReview, { ...anchor, concepts: [renamed] });
+  await a.save();
+  const disk = await RenameStore.open(io, file.path);
+  assert.deepEqual(disk.manifest.regions[0].practice, { ...practice, concepts: [renamed] });
+  assert.deepEqual((await disk.readSurface(page.id))[0].customData?.inkReview, { ...anchor, concepts: [renamed] });
+});
 
 test('simulated rename host refreshes clean panes with newly saved ink before their next same-block edit', async t => {
   const { io, file, page, a, b, plugin, rebuilds } = await renameFixture(t);

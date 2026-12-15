@@ -17,6 +17,7 @@ import { cardReference } from './cards';
 import { scribbleRegion, scribbleHits } from './scribble';
 import { closedLoopPolygon, hitStrokePath, recognizeShape, RecognizedShape, strokeWorldPoints } from './ink-gestures';
 import { createTapeElement, findTapeAt, isTapeElement, isTapeRevealed } from './tape';
+import { stripDuplicatedReviews, stripNewReviewConflicts } from './review-model';
 import { createRulerLineElement, projectAlongRulerEdge, rulerEdgeProjection, RulerState } from './ruler';
 import type { LassoFilter } from './preferences';
 
@@ -335,7 +336,11 @@ export const InkCanvas = React.memo(React.forwardRef<CanvasHandle | null, Props>
       const effectiveChanges = forceFullSync.current ? null : changes;
       const raw = api.getSceneElementsIncludingDeleted();
       const needsSanitizeScan = effectiveChanges === null || effectiveChanges.some(e => !e.isDeleted && !!(e.customData?.pageinkText || e.customData?.pageinkCard?.kind === 'ink'));
-      const safe = needsSanitizeScan ? sanitizeOrphanedRefs(raw) : raw;
+      let safe = needsSanitizeScan ? sanitizeOrphanedRefs(raw) : raw;
+      const previous = scene.current;
+      if ((effectiveChanges ?? raw).some(e => !e.isDeleted && !!e.customData?.inkReview && !previous.pageOf(e.id))) {
+        safe = stripNewReviewConflicts(safe, id => previous.pageOf(id) !== undefined);
+      }
       try {
         if (safe !== raw) {
           api.updateScene({ elements: safe, captureUpdate: NEVER });
@@ -1414,6 +1419,7 @@ export const InkCanvas = React.memo(React.forwardRef<CanvasHandle | null, Props>
     onPointerDownCapture={onPointerDown} onPointerMoveCapture={onPointerMove} onPointerUpCapture={onPointerUp} onPointerCancelCapture={onPointerCancel}>
     {kind === 'pages' ? <PaperLayer layout={layout} views={views} pdf={pdf} sourceIssue={session.sourceIssue}/> : <GridLayer views={views} template={kind === 'canvas' ? session.manifest.pages[0].template : 'blank'} dark={dark}/>}
     {initial ? <Excalidraw langCode="zh-CN" excalidrawAPI={setApi} theme={dark ? 'dark' : 'light'} viewModeEnabled={props.readOnly ?? false} gridModeEnabled={!!props.gridSnap}
+      onDuplicate={stripDuplicatedReviews}
       initialData={{ elements: initial.elements, files: { ...session.files }, appState: { viewBackgroundColor: 'transparent', currentItemRoughness: 0, gridModeEnabled: !!props.gridSnap, gridSize: 24, penMode: !props.fingerDraws, ...initial.appState } }}
       UIOptions={{ canvasActions: { loadScene: false, saveToActiveFile: false, export: false, saveAsImage: false, changeViewBackgroundColor: false, clearCanvas: false, toggleTheme: false } }}
       handleKeyboardGlobally={false} detectScroll={false} onScrollChange={onScroll} onChange={onKernelChange}/>

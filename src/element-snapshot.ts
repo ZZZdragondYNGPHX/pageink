@@ -2,6 +2,10 @@ import type { Element } from './model';
 
 const sharedRawPoints = new WeakSet<readonly [number, number][]>();
 
+export function sameElementRevision(a: Element | undefined, b: Element | undefined): boolean {
+  return a === b || !!a && !!b && a.id === b.id && a.version === b.version && a.versionNonce === b.versionNonce;
+}
+
 /** Freehand geometry is replaced, never edited in place, by the pinned kernel.
  * Freeze its payload so snapshots can share millions of points without risking
  * unnoticed history corruption. Non-freehand editable structures remain copied.

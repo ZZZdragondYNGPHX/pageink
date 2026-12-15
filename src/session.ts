@@ -2,7 +2,7 @@ import { BinaryFiles } from '@excalidraw/excalidraw/types';
 import { Element, Rect, uid } from './model';
 import { DocumentStore, SurfaceBlocks, ensureDir, Conflict } from './storage';
 import { History } from './history';
-import { snapshotElement } from './element-snapshot';
+import { sameElementRevision, snapshotElement } from './element-snapshot';
 import { dataUrlBytes, imageFile, readDataURL } from './binary';
 
 export type SaveState = 'saved' | 'pending' | 'saving' | 'failed';
@@ -58,7 +58,7 @@ export class Session {
     const previous = this.surfaces.get(id) ?? [];
     let prefix = 0;
     while (prefix < previous.length && prefix < elements.length && previous[prefix] === elements[prefix]) prefix++;
-    if (previous.length === elements.length && (prefix === elements.length || previous.every((e, i) => e === elements[i] || e.id === elements[i].id && e.version === elements[i].version))) return;
+    if (previous.length === elements.length && (prefix === elements.length || previous.every((e, i) => sameElementRevision(e, elements[i])))) return;
     const tracker = this.trackers.get(id) ?? new SurfaceBlocks(id);
     this.trackers.set(id, tracker);
     // Kernel elements can be mutated in place. Keep committed/history objects independent,
@@ -70,7 +70,7 @@ export class Session {
       if (previous[i] === e) { snapshot.push(e); continue; }
       let old = previous[i];
       if (old && old.id !== e.id) { prior ??= new Map(previous.map(item => [item.id, item])); old = prior.get(e.id)!; }
-      snapshot.push(old?.id === e.id && old.version === e.version ? old : snapshotElement(e));
+      snapshot.push(sameElementRevision(old, e) ? old : snapshotElement(e));
     }
     const changes = tracker.changes(snapshot);
     if (!changes.size) return;

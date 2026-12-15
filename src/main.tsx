@@ -1,12 +1,12 @@
 import React from 'react';
 import { createRoot, Root } from 'react-dom/client';
-import { type App, Plugin, FileView, WorkspaceLeaf, TFile, TFolder, Notice, Modal, normalizePath, parseLinktext, FuzzySuggestModal, MarkdownView, type ViewStateResult, Menu, setIcon } from 'obsidian';
+import { type App, Plugin, FileView, ItemView, WorkspaceLeaf, TFile, TFolder, Notice, Modal, normalizePath, parseLinktext, FuzzySuggestModal, MarkdownView, type ViewStateResult, Menu, setIcon } from 'obsidian';
 import { DocumentStore, FileIO, SurfaceBlocks, ensureDir, forkDocument } from './storage';
-import { newManifest, newPage, digest, parseManifest, safePath, Manifest, PageTemplate, Rect, type Element } from './model';
+import { newManifest, newPage, digest, parseManifest, safePath, uid, Manifest, PageTemplate, Rect, type Element } from './model';
 import { Session } from './session';
 import { PdfService } from './pdf';
 import { Workspace } from './Workspace';
-import { unpack } from './export';
+import { InvalidReviewBackup, unpack } from './archive';
 import { registerInkEmbeds } from './embed-host';
 import { BacklinkTracker, InkSubpathSuggest } from './ink-suggest';
 import { clearInkFontFaces } from './kernel-assets';
@@ -24,8 +24,35 @@ import { LibrarySources } from './library-search-host';
 import { dailyNotePath } from './library-search';
 import { NoteProperties } from './properties-host';
 import { PageInkSettingTab } from './settings-tab';
+import { PracticeArena } from './PracticeArena';
+import type { PracticeArenaHost, PracticeLaunchFilter } from './practice-types';
+import { IncompleteReviewHistoryError, isReviewEventPath, ReviewStore } from './review-store';
+import { practiceRenderScale, remapConceptPaths, remapRegionConcepts, type PracticeItem } from './review-model';
+import { buildPracticeQueue, summarizePracticeStats } from './review-fsrs';
+import { renderPracticeArea } from './preview';
 
 const VIEW = 'drawing-local-view';
+const PRACTICE_VIEW = 'pageink-practice';
+
+function confirmBodyOnly(app: App, action: '导出' | '恢复', message: string, signal?: AbortSignal) {
+  return new Promise<boolean>(resolve => {
+    signal?.throwIfAborted();
+    const modal = new Modal(app);
+    modal.titleEl.setText(`重练记录无法${action}`);
+    modal.contentEl.createEl('p', { text: message });
+    modal.contentEl.createEl('p', { text: action === '恢复'
+      ? '仅恢复正文会保留题目，跳过历史评分和作答。原备份不会被修改。'
+      : '题目、草稿纸和附件都会保留。备份将不含历史评分和作答，库中的记录不会被修改。' });
+    const buttons = modal.contentEl.createDiv({ cls: 'modal-button-container' });
+    const close = () => modal.close();
+    buttons.createEl('button', { text: '取消' }).onclick = close;
+    buttons.createEl('button', { text: action === '恢复' ? '仅恢复正文' : '仅导出正文（不含重练历史）', cls: 'mod-cta' })
+      .onclick = () => { resolve(true); close(); };
+    modal.onClose = () => { signal?.removeEventListener('abort', close); resolve(false); };
+    signal?.addEventListener('abort', close, { once: true });
+    modal.open();
+  });
+}
 
 class VaultIO implements FileIO {
   constructor(private plugin: DrawingPlugin) {}
@@ -251,6 +278,7 @@ class DrawingView extends FileView implements WorkspaceHost {
       menu.addItem(item => item.setSection('pageink-view').setTitle(chrome?.scratchOpen ? '收起草稿纸' : '打开草稿纸').setIcon('notebook-pen').setChecked(!!chrome?.scratchOpen).onClick(() => this.actions?.toggleScratch()));
     }
     menu.addItem(item => item.setSection('pageink-view').setTitle('搜索笔记内容').setIcon('search').onClick(() => this.actions?.search()));
+    menu.addItem(item => item.setSection('pageink-view').setTitle('重练本笔记题目').setIcon('graduation-cap').onClick(() => this.actions?.openPracticeForDocument?.()));
     menu.addItem(item => item.setSection('pageink-view').setTitle('导出…').setIcon('share').onClick(() => this.actions?.openExport()));
     menu.addItem(item => item.setSection('pageink-view').setTitle(paged ? '纸张与页边距…' : '画布样式…').setIcon('sliders-horizontal').onClick(() => this.actions?.openPageSettings()));
     menu.addItem(item => item.setSection('pageink-view').setTitle('专注模式').setIcon('expand').setChecked(!!chrome?.focus).onClick(() => this.actions?.toggleFocus()));
@@ -337,6 +365,65 @@ class DrawingView extends FileView implements WorkspaceHost {
   async reload() { const file = this.file; if (!file) return; await this.onUnloadFile(); await this.onLoadFile(file); }
 
   // ---------- WorkspaceHost ----------
+  listConcepts() { return this.app.vault.getMarkdownFiles().map(file => file.path); }
+  openPractice(filter?: PracticeLaunchFilter) { return this.plugin.openPracticeView(filter); }
+  listPracticeAttempts(reviewId: string) { return this.plugin.reviewStore.listAttempts(reviewId); }
+  linkPracticeConcept(path: string) { return this.plugin.openConcept(path); }
+  private async reviewIds(session: Session, signal: AbortSignal) {
+    const ids = new Set<string>();
+    for (const region of session.manifest.regions) if (region.practice) ids.add(region.practice.reviewId);
+    for (const page of session.manifest.pages) {
+      signal.throwIfAborted();
+      for (const element of await session.read(page.id)) {
+        if (!element.isDeleted && element.customData?.inkReview) ids.add(element.customData.inkReview.reviewId);
+      }
+    }
+    signal.throwIfAborted();
+    return ids;
+  }
+  async exportReviewBackup(signal: AbortSignal) {
+    const session = this.session;
+    if (!session) throw Error('笔记已关闭，无法导出重练记录。');
+    const ids = await this.reviewIds(session, signal);
+    if (!ids.size) return;
+    try { return await this.plugin.reviewStore.exportBackup(ids); }
+    catch (error) {
+      if (!(error instanceof IncompleteReviewHistoryError)) throw error;
+      const exportBody = this.session === session && await confirmBodyOnly(this.app, '导出', error.message, signal);
+      if (!exportBody || this.session !== session) throw new DOMException('导出已取消', 'AbortError');
+    }
+  }
+  private summary?: { documentId: string; total: number; due: number };
+  practiceSummaryForDocument(documentId: string) { return this.summary?.documentId === documentId ? this.summary : undefined; }
+  onPracticeSummaryChange(listener: () => void) {
+    const session = this.session!;
+    let task: AbortController | undefined, timer: number | undefined;
+    let previousIds: Set<string> | undefined;
+    const refresh = async () => {
+      task?.abort(); task = new AbortController();
+      const { signal } = task;
+      const ids = await this.reviewIds(session, signal), now = Date.now();
+      if (previousIds?.size === ids.size && [...ids].every(id => previousIds?.has(id))) return;
+      const states = ids.size ? await this.plugin.reviewStore.getAllStates(ids, now, this.prefs.get().review.desiredRetention) : undefined;
+      signal.throwIfAborted();
+      previousIds = ids;
+      let due = 0;
+      for (const state of states?.values() ?? []) if (state.state === 'new' || state.dueAt <= now) due++;
+      if (this.summary?.documentId === session.manifest.id && this.summary.total === ids.size && this.summary.due === due) return;
+      this.summary = { documentId: session.manifest.id, total: ids.size, due };
+      listener();
+    };
+    const schedule = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => void refresh().catch((error: Error) => {
+        if (error.name !== 'AbortError') new Notice(error.message);
+      }), 200);
+    };
+    schedule();
+    session.listeners.add(schedule);
+    const unsubscribe = this.plugin.subscribePractice(() => { previousIds = undefined; schedule(); });
+    return () => { unsubscribe(); session.listeners.delete(schedule); window.clearTimeout(timer); task?.abort(); };
+  }
   openLibrary() { return this.plugin.notes.openLibrary(); }
   properties() { return this.file ? this.plugin.properties.open(this.file.path) : Promise.resolve(); }
   fileName() { return this.file?.basename ?? this.session?.manifest.title ?? '绘写笔记'; }
@@ -476,6 +563,108 @@ class DrawingView extends FileView implements WorkspaceHost {
   }
 }
 
+class PracticeView extends ItemView implements PracticeArenaHost {
+  private root?: Root;
+  private filter: PracticeLaunchFilter = { mode: 'due' };
+  private renderVersion = 0;
+  private pdfs = new Map<string, Promise<PdfService>>();
+  constructor(leaf: WorkspaceLeaf, private plugin: DrawingPlugin) { super(leaf); this.navigation = true; }
+  getViewType() { return PRACTICE_VIEW; }
+  getDisplayText() { return '手写重练'; }
+  getIcon() { return 'graduation-cap'; }
+  getState() { return { ...this.filter }; }
+  async setState(state: Record<string, unknown>, result: ViewStateResult) {
+    const { mode, documentId, documentTitle, conceptPath } = state;
+    this.filter = {
+      mode: mode === 'blind' || mode === 'concept' || (mode === 'document' && typeof documentId === 'string') ? mode : 'due',
+      ...(typeof documentId === 'string' && { documentId }),
+      ...(typeof documentTitle === 'string' && { documentTitle }),
+      ...(typeof conceptPath === 'string' && { conceptPath }),
+    };
+    this.render(); result.history = true;
+    await super.setState(state, result);
+  }
+  private changeFilter = (filter: PracticeLaunchFilter) => {
+    this.filter = filter; this.app.workspace.requestSaveLayout();
+  };
+  private render() {
+    this.root?.render(<ErrorBoundary key={++this.renderVersion} onReload={() => this.render()}>
+      <PracticeArena host={this} initialFilter={this.filter} onFilterChange={this.changeFilter}/>
+    </ErrorBoundary>);
+  }
+  async onOpen() {
+    this.contentEl.addClass('ink-view');
+    this.root = createRoot(this.contentEl.createDiv({ cls: 'ink-react-root' }));
+    this.render();
+  }
+  async onClose() {
+    this.root?.unmount(); this.root = undefined;
+    const pending = [...this.pdfs.values()]; this.pdfs.clear();
+    await Promise.allSettled(pending.map(async pdf => (await pdf).destroy()));
+  }
+  get prefs() { return this.plugin.prefs; }
+  theme() { return this.containerEl.ownerDocument.body.classList.contains('theme-dark') ? 'dark' as const : 'light' as const; }
+  onThemeChange(listener: () => void) { const ref = this.app.workspace.on('css-change', listener); return () => this.app.workspace.offref(ref); }
+  subscribe(listener: () => void) { return this.plugin.subscribePractice(listener); }
+  async loadSession(filter: PracticeLaunchFilter, signal: AbortSignal) {
+    const { items, states, stats, issues, now } = await this.plugin.scanPractice(signal);
+    // An explicit Markdown launch must stay on that concept even when it has no questions yet.
+    if (filter.mode === 'concept' && filter.conceptPath && !stats.byConcept.has(filter.conceptPath)) {
+      stats.byConcept.set(filter.conceptPath, summarizePracticeStats([], states, now).global);
+    }
+    return { items, states, stats, issues, queue: buildPracticeQueue(items, states, { ...filter, now }) };
+  }
+  private sourcePdf(source: NonNullable<Manifest['pdf']>) {
+    const key = `${source.path}:${source.sha256}`;
+    const cached = this.pdfs.get(key);
+    if (cached) this.pdfs.delete(key);
+    else if (this.pdfs.size >= 2) {
+      const [oldest, previous] = this.pdfs.entries().next().value!;
+      this.pdfs.delete(oldest);
+      void previous.then(pdf => pdf.destroy()).catch((error: Error) => console.error(error));
+    }
+    const pending = cached ?? PdfService.open(this.plugin.io, source).catch(error => {
+      if (this.pdfs.get(key) === pending) this.pdfs.delete(key);
+      throw error;
+    });
+    this.pdfs.set(key, pending);
+    return pending;
+  }
+  async renderCard(item: PracticeItem, options: Parameters<PracticeArenaHost['renderCard']>[1], signal: AbortSignal) {
+    signal.throwIfAborted();
+    const live = this.plugin.views().find(view => view.file?.path === item.documentPath && view.session?.manifest.id === item.documentId);
+    const session = live?.session ?? new Session(await DocumentStore.open(this.plugin.io, item.documentPath));
+    signal.throwIfAborted();
+    const page = session.manifest.pages.find(p => p.id === item.pageId);
+    if (!page || session.manifest.id !== item.documentId) throw Error('重练来源已更改，请刷新题目。');
+    // renderPracticeArea reads only this page. Never flush an editor or take ownership of its PDF.
+    const pdf = page.pdfPage && session.manifest.pdf ? live?.pdf ?? await this.sourcePdf(session.manifest.pdf) : undefined;
+    signal.throwIfAborted();
+    return renderPracticeArea(session, page, item.rect, practiceRenderScale(item.rect, options.scale), {
+      ...options, maskMode: item.maskMode, cutoffY: item.cutoffY, targetElementId: item.elementId,
+    }, pdf, signal);
+  }
+  listAttempts(reviewId: string) { return this.plugin.reviewStore.listAttempts(reviewId); }
+  async recordRating({ item, attemptId, rating, saveAttempt, attempt, note }: Parameters<PracticeArenaHost['recordRating']>[0]) {
+    const retention = this.prefs.get().review.desiredRetention;
+    const event = await this.plugin.reviewStore.recordReview({
+      reviewId: item.reviewId, attemptId, rating, retention, note, attempt: saveAttempt ? attempt : undefined,
+    });
+    return { event, nextState: await this.plugin.reviewStore.getState(item.reviewId, Date.now(), retention) };
+  }
+  async undoRating(eventId: string, reviewId: string) {
+    await this.plugin.reviewStore.undoReview(eventId, reviewId);
+    return this.plugin.reviewStore.getState(reviewId, Date.now(), this.prefs.get().review.desiredRetention);
+  }
+  async openSource(item: PracticeItem) {
+    const path = await this.plugin.resolveDocument(item.documentPath, item.documentId);
+    const existing = this.plugin.views().some(view => view.file?.path === path);
+    await this.plugin.notes.open(path, { page: item.pageId, region: item.regionId, rect: item.rect }, existing ? undefined : 'tab');
+  }
+  openConcept(path: string) { return this.plugin.openConcept(path); }
+  openLibrary() { return this.plugin.notes.openLibrary(); }
+}
+
 export default class DrawingPlugin extends Plugin {
   notes!: NotesHost;
   properties!: NoteProperties;
@@ -489,9 +678,15 @@ export default class DrawingPlugin extends Plugin {
   closingViews = new Map<string, Promise<void>>();
   backlinkTracker!: BacklinkTracker;
   prefs!: PreferenceStore;
+  reviewStore!: ReviewStore;
   elements!: ElementsLibraryStore;
   async onload() {
-    this.prefs = new PreferenceStore(normalizePreferences(await this.loadData()), value => this.saveData(value));
+    const data = await this.loadData() as { reviewWriterId?: string } | null;
+    const reviewWriterId = typeof data?.reviewWriterId === 'string' && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(data.reviewWriterId)
+      ? data.reviewWriterId : uid();
+    if (reviewWriterId !== data?.reviewWriterId) await this.saveData({ ...data, reviewWriterId });
+    this.reviewStore = new ReviewStore(this.io, reviewWriterId);
+    this.prefs = new PreferenceStore(normalizePreferences(data), value => this.saveData({ ...value, reviewWriterId }));
     this.addSettingTab(new PageInkSettingTab(this.app, this));
     this.syncRibbonIcon();
     this.register(this.prefs.subscribe(() => this.syncRibbonIcon()));
@@ -515,6 +710,7 @@ export default class DrawingPlugin extends Plugin {
     this.registerHoverLinkSource(VIEW, { display: 'PageInk', defaultMod: true });
     this.registerHoverLinkSource('pageink-library', { display: 'PageInk', defaultMod: true });
     this.registerView(VIEW, leaf => new DrawingView(leaf, this));
+    this.registerView(PRACTICE_VIEW, leaf => new PracticeView(leaf, this));
     this.registerExtensions(['inknote'], VIEW);
     const live = (path: string) => this.views().find(view => view.file?.path === path)?.session ?? this.unsavedSessions.get(path);
     this.registerEditorSuggest(new InkSubpathSuggest(this.app, path => live(path)?.manifest, () => this.prefs.get().embedMaxWidth));
@@ -522,6 +718,9 @@ export default class DrawingPlugin extends Plugin {
     this.properties = new NoteProperties(this.app, this.io, live);
     this.register(() => this.properties.dispose());
     this.notes = this.addChild(new NotesHost(this, {
+      practiceStats: async signal => (await this.scanPractice(signal)).stats.global,
+      openPractice: (mode = 'due') => this.openPracticeView({ mode }),
+      subscribePractice: listener => this.reviewStore.subscribe(listener),
       create: async (kind, folder) => {
         if (kind === 'text') await this.createText('', folder);
         else if (kind) await this.create(kind, { folder });
@@ -547,6 +746,18 @@ export default class DrawingPlugin extends Plugin {
     this.addCommand({ id: 'annotate-pdf', name: '批注库中的 PDF…', callback: () => this.pickVaultPdf() });
     this.addCommand({ id: 'import-pdf', name: '导入 PDF 并批注…', callback: () => this.chooseFile('.pdf', async file => this.importPdf(file.name, await file.arrayBuffer())) });
     this.addCommand({ id: 'restore-package', name: '从备份恢复（.inkpack）…', callback: () => this.chooseFile('.inkpack,.zip', file => this.restorePackage(file)) });
+    this.addCommand({ id: 'practice-due', name: '打开今日手写重练台', callback: () => this.notes.run(() => this.openPracticeView({ mode: 'due' })) });
+    this.addCommand({ id: 'practice-blind', name: '开始跨笔记知识点盲练', callback: () => this.notes.run(() => this.openPracticeView({ mode: 'blind' })) });
+    this.addCommand({ id: 'practice-current-note', name: '重练当前笔记关联题目', checkCallback: checking => {
+      const view = active(), file = this.app.workspace.getActiveViewOfType(MarkdownView)?.file;
+      if (!view?.session && !file) return false;
+      if (!checking) {
+        if (file) this.notes.run(() => this.openPracticeView({ mode: 'concept', conceptPath: file.path }));
+        else view?.actions?.openPracticeForDocument?.();
+      }
+      return true;
+    } });
+    this.addCommand({ id: 'practice-selection', name: '将所选内容设为「从这里重做」重练题', checkCallback: withView(view => view.actions?.markSelectionForPractice?.()) });
     this.addCommand({ id: 'open-companion-ink', name: '在右侧打开伴随手写笔记', checkCallback: checking => {
       const file = this.app.workspace.getActiveFile(); if (file?.extension !== 'md') return false;
       if (!checking) void this.openCompanionInkNote(file).catch((e: Error) => new Notice(e.message)); return true;
@@ -560,6 +771,12 @@ export default class DrawingPlugin extends Plugin {
     this.addCommand({ id: 'relink-source', name: '重新关联原 PDF…', checkCallback: (checking: boolean) => { const view = active(); if (!view?.session?.manifest.pdf) return false; if (!checking) view.relinkSource(); return true; } });
     this.addCommand({ id: 'restore-copy', name: '历史版本…', checkCallback: withView(view => view.showVersions()) });
     this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
+      if (file instanceof TFile && file.extension === 'inknote') menu.addItem(item => item.setTitle('重练本笔记题目').setIcon('graduation-cap').onClick(() => this.notes.run(async () => {
+        const view = this.views().find(v => v.file === file && v.actions);
+        if (view) return view.actions?.openPracticeForDocument?.();
+        const manifest = parseManifest(await this.io.read(file.path));
+        await this.openPracticeView({ mode: 'document', documentId: manifest.id, documentTitle: file.basename });
+      })));
       if (file instanceof TFile && file.extension === 'md') menu.addItem(item => item.setTitle('在右侧打开伴随手写笔记').setIcon('notebook-pen').onClick(() => { void this.openCompanionInkNote(file).catch((e: Error) => new Notice(e.message)); }));
       if (file instanceof TFile && file.extension === 'pdf') menu.addItem(item => item.setTitle('创建批注笔记').setIcon('pencil').onClick(() => { void this.importPdf(file.basename, undefined, file).catch((e: Error) => new Notice(e.message)); }));
       if (file instanceof TFolder) {
@@ -618,6 +835,36 @@ export default class DrawingPlugin extends Plugin {
   }
 
   views() { return this.app.workspace.getLeavesOfType(VIEW).map(leaf => leaf.view).filter((view): view is DrawingView => view instanceof DrawingView); }
+  async openPracticeView(filter: PracticeLaunchFilter = { mode: 'due' }) {
+    const workspace = this.app.workspace;
+    const leaf = workspace.getLeavesOfType(PRACTICE_VIEW)[0] ?? workspace.getLeaf('tab');
+    await leaf.setViewState({ type: PRACTICE_VIEW, active: true, state: { ...filter } });
+    await workspace.revealLeaf(leaf);
+    workspace.setActiveLeaf(leaf, { focus: true });
+  }
+  async openConcept(path: string) {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile) || file.extension.toLowerCase() !== 'md') throw Error('找不到关联的知识点笔记。');
+    const existing = this.app.workspace.getLeavesOfType('markdown').some(leaf => leaf.view instanceof MarkdownView && leaf.view.file === file);
+    await this.notes.open(path, undefined, existing ? undefined : 'tab');
+  }
+  async scanPractice(signal?: AbortSignal) {
+    const paths = this.app.vault.getFiles().filter(file => file.extension.toLowerCase() === 'inknote').map(file => file.path);
+    const { items, issues } = await this.reviewStore.scanVaultPracticeItems(paths, { signal });
+    const now = Date.now(), retention = this.prefs.get().review.desiredRetention;
+    const states = await this.reviewStore.getAllStates(items.map(item => item.reviewId), now, retention);
+    signal?.throwIfAborted();
+    return { items, states, stats: summarizePracticeStats(items, states, now), issues: [...issues, ...this.reviewStore.diagnostics], now };
+  }
+  subscribePractice(listener: () => void) {
+    const { vault } = this.app;
+    const unsubscribe = this.reviewStore.subscribe(listener);
+    const relevant = (path: string) => /\.inknote$/i.test(path) || isReviewEventPath(path);
+    const changed = (file: { path: string }) => { if (relevant(file.path)) listener(); };
+    const refs = [vault.on('create', changed), vault.on('modify', changed), vault.on('delete', changed),
+      vault.on('rename', (file, oldPath) => { if (relevant(oldPath) || relevant(file.path)) listener(); })];
+    return () => { unsubscribe(); for (const ref of refs) vault.offref(ref); };
+  }
   syncRibbonIcon() {
     if (this.prefs.get().showRibbonIcon) this.ribbonIcon ??= this.addRibbonIcon('notebook-pen', '新建绘写笔记', () => new CreateModal(this, undefined, 'pages').open());
     else { this.ribbonIcon?.remove(); this.ribbonIcon = undefined; }
@@ -759,7 +1006,18 @@ export default class DrawingPlugin extends Plugin {
       const folder = this.newFolder();
       if (folder) await ensureDir(this.io, folder);
       const path = await this.uniquePath(file.name.replace(/\.(inkpack|zip)$/i, ''), 'inknote', folder);
-      await unpack(this.io, new Uint8Array(await file.arrayBuffer()), path, (done, total) => notice.setMessage(`正在恢复备份 ${done}/${total}…`));
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const progress = (done: number, total: number) => notice.setMessage(`正在恢复备份 ${done}/${total}…`);
+      try {
+        await unpack(this.io, bytes, path, progress, undefined, {
+          onReviewBackup: (backup, idRemap, written) => this.reviewStore.importBackup(backup, idRemap, written),
+        });
+      } catch (error) {
+        if (!(error instanceof InvalidReviewBackup)) throw error;
+        notice.setMessage('重练记录无法恢复');
+        if (!await confirmBodyOnly(this.app, '恢复', error.message)) return;
+        await unpack(this.io, bytes, path, progress, undefined, { skipReviewBackup: true });
+      }
       await this.openPath(path);
     } finally { notice.hide(); this.restoringPackage = false; }
   }
@@ -803,13 +1061,59 @@ export default class DrawingPlugin extends Plugin {
     const folder = this.app.vault.getAbstractFileByPath(newPath) instanceof TFolder;
     if (!folder && !/\.(pdf|md|inknote)$/i.test(oldPath)) return;
     const moved = (path: string) => path === oldPath ? newPath : path.startsWith(oldPath + '/') ? newPath + path.slice(oldPath.length) : path;
+    const revisions = new Map<string, Pick<Element, 'version' | 'versionNonce'>>();
+    let maxVersion = 0;
     const retargetElement = (element: Element): Element => {
       const data = element.customData, text = data?.pageinkText, card = data?.pageinkCard;
-      if ((!text || moved(text.path) === text.path) && (!card || card.kind !== 'ink' || moved(card.path) === card.path)) return element;
-      return { ...element, version: element.version + 1, customData: { ...data,
+      const review = data?.inkReview && remapConceptPaths(data.inkReview, moved);
+      if (review === data?.inkReview && (!text || moved(text.path) === text.path) && (!card || card.kind !== 'ink' || moved(card.path) === card.path)) return element;
+      // The same revision must map identically in disk comparisons, live panes and both history stacks.
+      const key = `${element.id}:${element.version}:${element.versionNonce}`;
+      let revision = revisions.get(key);
+      if (!revision) {
+        maxVersion = Math.max(maxVersion, element.version) + 1;
+        revision = { version: maxVersion, versionNonce: Math.floor(Math.random() * 2 ** 30) };
+        revisions.set(key, revision);
+      }
+      return { ...element, ...revision, customData: { ...data,
+        ...(review && { inkReview: review }),
         ...(text ? { pageinkText: { ...text, path: moved(text.path) } } : {}),
         ...(card?.kind === 'ink' ? { pageinkCard: { ...card, path: moved(card.path) } } : {}),
       } };
+    };
+    const retargetHistory = (session: Session) => {
+      session.bodyHistory.remapElements(retargetElement, layout => remapRegionConcepts(layout, moved));
+      session.scratchHistory.remapElements(retargetElement);
+    };
+    const historySurfaces = new Set<string>();
+    const referencedSurfaces = async (manifest: Manifest) => {
+      const ids = new Set([...manifest.pages.map(page => page.id), ...historySurfaces]);
+      for (const [key, path] of Object.entries(manifest.chunks)) {
+        const separator = key.lastIndexOf('/');
+        if (separator < 1) continue;
+        const id = key.slice(0, separator);
+        // Deleted pages may retain chunks. A dangling, unreachable entry must not block live pages.
+        if (!ids.has(id) && (id === 'scratch' || await this.io.exists(path))) ids.add(id);
+      }
+      return ids;
+    };
+    const retargetSession = async (session: Session) => {
+      let metadata = remapRegionConcepts(session.manifest, moved), elementsChanged = false;
+      if (session.manifest.pdf && moved(session.manifest.pdf.path) !== session.manifest.pdf.path) {
+        session.manifest.pdf.path = moved(session.manifest.pdf.path);
+        metadata = true;
+      }
+      if (metadata) session.metadataChanged();
+      if (folder || !/\.pdf$/i.test(oldPath)) {
+        const surfaces = await referencedSurfaces(session.manifest);
+        for (const id of session.surfaces.keys()) surfaces.add(id);
+        for (const id of surfaces) {
+          const elements = await session.load(id), updated = elements.map(retargetElement);
+          if (updated.some((element, index) => element !== elements[index])) { session.change(id, updated, false); elementsChanged = true; }
+        }
+      }
+      retargetHistory(session);
+      return { changed: metadata || elementsChanged, elementsChanged };
     };
     for (const [path, session] of [...this.unsavedSessions]) if (moved(path) !== path) { this.unsavedSessions.delete(path); session.store.path = moved(path); this.unsavedSessions.set(moved(path), session); }
     if (oldPath.endsWith('.inknote') && await this.io.exists(`${oldPath}.last-good.json`)) {
@@ -826,22 +1130,21 @@ export default class DrawingPlugin extends Plugin {
           Number(!!b.session && (b.session.dirty.size > 0 || b.session.metadataDirty)) - Number(!!a.session && (a.session.dirty.size > 0 || a.session.metadataDirty))
           || Number(!!a.isPreview) - Number(!!b.isPreview));
         const primary = liveViews[0]?.session ?? this.unsavedSessions.get(file.path) ?? new Session(await DocumentStore.open(this.io, file.path));
+        revisions.clear(); historySurfaces.clear(); maxVersion = 0;
+        for (const session of new Set([primary, ...liveViews.map(view => view.session)])) {
+          if (!session) continue;
+          for (const history of [session.bodyHistory, session.scratchHistory]) {
+            const refs = history.references();
+            maxVersion = Math.max(maxVersion, refs.maxVersion);
+            for (const id of refs.surfaces) historySurfaces.add(id);
+          }
+        }
         const dirtyExtras = new Set(liveViews.slice(1)
           .map(view => view.session)
           .filter((session): session is Session => !!session && session !== primary && (session.dirty.size > 0 || session.metadataDirty)));
-        let changed = false, elementsChanged = false;
-        if (primary.manifest.pdf && moved(primary.manifest.pdf.path) !== primary.manifest.pdf.path) {
-          primary.manifest.pdf.path = moved(primary.manifest.pdf.path); primary.metadataChanged(); changed = true;
-        }
-        if (folder || !/\.pdf$/i.test(oldPath)) {
-          const surfaces = new Set([...primary.manifest.pages.map(page => page.id), ...Object.keys(primary.manifest.chunks).map(key => key.slice(0, key.lastIndexOf('/'))), ...primary.surfaces.keys()]);
-          for (const id of surfaces) {
-            const elements = await primary.load(id), updated = elements.map(retargetElement);
-            if (updated.some((element, index) => element !== elements[index])) { primary.change(id, updated, false); changed = true; elementsChanged = true; }
-          }
-        }
-        primary.bodyHistory.remapElements(retargetElement); primary.scratchHistory.remapElements(retargetElement);
+        const { changed, elementsChanged } = await retargetSession(primary);
         const diskBefore = liveViews.length > 1 ? await DocumentStore.open(this.io, file.path) : undefined;
+        if (diskBefore) remapRegionConcepts(diskBefore.manifest, moved);
         if (changed) await primary.flush();
         if (elementsChanged) await liveViews[0]?.actions?.rebuildScenes?.();
         for (const extra of liveViews.slice(1)) {
@@ -852,13 +1155,13 @@ export default class DrawingPlugin extends Plugin {
           const canAdoptDisk = (changed || extraPreRev !== primary.store.manifest.revision) && !dirtyExtras.has(session) && session.dirty.size === 0 && !session.metadataDirty && session.store.manifest.revision === extraPreRev;
           if (canAdoptDisk) {
             const freshStore = await DocumentStore.open(this.io, file.path);
-            const surfaceIds = new Set([...freshStore.manifest.pages.map(page => page.id), ...Object.keys(freshStore.manifest.chunks).map(key => key.slice(0, key.lastIndexOf('/')))]);
+            const surfaceIds = await referencedSurfaces(freshStore.manifest);
             const freshSurfaces = new Map<string, Element[]>();
             for (const id of surfaceIds) freshSurfaces.set(id, await freshStore.readSurface(id));
             let onlyRetargeted = diskBefore?.manifest.revision === extraPreRev
               && JSON.stringify({ pages: freshStore.manifest.pages, regions: freshStore.manifest.regions }) === JSON.stringify({ pages: diskBefore.manifest.pages, regions: diskBefore.manifest.regions });
             if (onlyRetargeted && diskBefore) {
-              const beforeSurfaceIds = new Set([...surfaceIds, ...diskBefore.manifest.pages.map(page => page.id), ...Object.keys(diskBefore.manifest.chunks).map(key => key.slice(0, key.lastIndexOf('/')))]);
+              const beforeSurfaceIds = new Set([...surfaceIds, ...await referencedSurfaces(diskBefore.manifest)]);
               for (const id of beforeSurfaceIds) {
                 const before = (await diskBefore.readSurface(id)).map(retargetElement), fresh = freshSurfaces.get(id) ?? [];
                 if (before.length !== fresh.length || JSON.stringify(before) !== JSON.stringify(fresh)) { onlyRetargeted = false; break; }
@@ -876,7 +1179,7 @@ export default class DrawingPlugin extends Plugin {
                 session.revisions.set(id, session.revision(id) + 1);
               }
               if (onlyRetargeted) {
-                session.bodyHistory.remapElements(retargetElement); session.scratchHistory.remapElements(retargetElement);
+                retargetHistory(session);
               } else {
                 session.bodyHistory.clear(); session.scratchHistory.clear();
               }
@@ -885,18 +1188,7 @@ export default class DrawingPlugin extends Plugin {
               continue;
             }
           }
-          let extraElementsChanged = false;
-          if (session.manifest.pdf && moved(session.manifest.pdf.path) !== session.manifest.pdf.path) {
-            session.manifest.pdf.path = moved(session.manifest.pdf.path); session.metadataChanged();
-          }
-          if (folder || !/\.pdf$/i.test(oldPath)) {
-            const surfaces = new Set([...session.manifest.pages.map(page => page.id), ...Object.keys(session.manifest.chunks).map(key => key.slice(0, key.lastIndexOf('/'))), ...session.surfaces.keys()]);
-            for (const id of surfaces) {
-              const elements = await session.load(id), updated = elements.map(retargetElement);
-              if (updated.some((element, index) => element !== elements[index])) { session.change(id, updated, false); extraElementsChanged = true; }
-            }
-          }
-          session.bodyHistory.remapElements(retargetElement); session.scratchHistory.remapElements(retargetElement);
+          const { elementsChanged: extraElementsChanged } = await retargetSession(session);
           session.notify();
           if (extraElementsChanged) await extra.actions?.rebuildScenes?.();
         }

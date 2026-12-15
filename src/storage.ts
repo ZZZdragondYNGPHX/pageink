@@ -1,6 +1,8 @@
 import { Manifest, Element, parseManifest, uid, retargetInternalSources, safePath } from './model';
 import { validateMixed } from './mixed';
 import { validateCards } from './cards';
+import { createPracticeIdRemap } from './review-model';
+import { sameElementRevision } from './element-snapshot';
 
 /** Vault-compatible I/O. Entry publication happens only after immutable dependencies exist. */
 export interface FileIO {
@@ -21,8 +23,18 @@ export async function ensureDir(io: FileIO, path: string): Promise<void> {
   const parts = path.split('/');
   for (let n = 1; n <= parts.length; n++) {
     const dir = parts.slice(0, n).join('/');
-    if (!(await io.exists(dir))) await io.mkdir(dir);
+    if (await io.exists(dir)) continue;
+    // Another writer can create the same parent between exists and mkdir.
+    try { await io.mkdir(dir); } catch (error) { if (!(await io.exists(dir))) throw error; }
   }
+}
+
+/** Only paths verified absent and registered before the first write belong here. */
+export async function rollbackCreatedFiles(io: FileIO, written: string[], error: unknown): Promise<never> {
+  const failed: string[] = [];
+  for (const path of written.reverse()) try { if (await io.exists(path)) await io.remove(path); } catch { failed.push(path); }
+  if (failed.length) throw Error(`${(error as Error).message}；未能清理本次写入的文件：${failed.join('、')}。`);
+  throw error;
 }
 export class DocumentStore {
   private queue: Promise<unknown> = Promise.resolve();
@@ -128,6 +140,8 @@ export async function forkDocument(io: FileIO, source: Manifest, path: string): 
   safePath(path);
   if (await io.exists(path)) throw Error('另存目标已存在。');
   const next = structuredClone(source); next.id = uid(); next.revision = uid(); next.parent = null;
+  const remap = createPracticeIdRemap();
+  next.regions = next.regions.map(remap.region);
   next.resourceDir = `Drawing Resources/${next.id}`;
   await ensureDir(io, `${next.resourceDir}/restored`);
   const resources = new Set([...Object.values(next.chunks), ...Object.values(next.assets).map(asset => asset.path)]);
@@ -135,7 +149,10 @@ export async function forkDocument(io: FileIO, source: Manifest, path: string): 
   const mapping = new Map<string, string>(); let index = 0;
   for (const resource of resources) {
     const target = `${next.resourceDir}/restored/${index++}.bin`;
-    if (chunks.has(resource)) await io.write(target, JSON.stringify(retargetInternalSources(JSON.parse(await io.read(resource)) as Element[], source.id, next.id)));
+    if (chunks.has(resource)) {
+      const elements = retargetInternalSources(JSON.parse(await io.read(resource)) as Element[], source.id, next.id);
+      await io.write(target, JSON.stringify(elements.map(remap.element)));
+    }
     else await io.writeBinary(target, await io.readBinary(resource));
     mapping.set(resource, target);
   }
@@ -154,9 +171,7 @@ export class SurfaceBlocks {
   changes(elements: readonly Element[]): Map<string, readonly Element[]> {
     const dirty = new Set<number>();
     for (let i = 0; i < Math.max(elements.length, this.previous.length); i++) {
-      const e = elements[i];
-      if (e === this.previous[i]) continue;
-      if (!e || e.id !== this.previous[i]?.id || this.previous[i]?.version !== e.version) dirty.add(Math.floor(i / this.size));
+      if (!sameElementRevision(this.previous[i], elements[i])) dirty.add(Math.floor(i / this.size));
     }
     const result = new Map<string, readonly Element[]>();
     for (const block of dirty) result.set(`${this.id}/${String(block).padStart(6, '0')}`, elements.slice(block * this.size, (block + 1) * this.size));

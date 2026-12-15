@@ -2,6 +2,7 @@ import type { BinaryFileData } from '@excalidraw/excalidraw/types';
 import { Element, uid } from './model';
 import { bounds, cloneElements } from './geometry';
 import { dataUrlBytes } from './binary';
+import { stripReviewFromElements } from './review-model';
 
 export interface SavedElementItem {
   id: string;
@@ -77,7 +78,7 @@ export function prepareLibraryInsert(item: SavedElementItem): { elements: Elemen
     fileIdMap.set(oldId, freshId);
     files[freshId] = { ...structuredClone(file), id: freshId as BinaryFileData['id'] };
   }
-  const elements = item.elements.map(e => {
+  const elements = stripReviewFromElements(item.elements).map(e => {
     if (e.type === 'image') {
       const mapped = e.fileId ? fileIdMap.get(e.fileId) : undefined;
       if (!mapped) throw new Error('该收藏缺少有效图片资源，无法插入。');

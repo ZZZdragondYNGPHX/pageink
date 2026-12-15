@@ -2,12 +2,14 @@ import type { ExcalidrawElement } from '@excalidraw/excalidraw/element/types';
 import { validateProperties, type JsonProperties } from './properties';
 import type { TextReference, InkAnchor } from './mixed';
 import type { CardReference } from './cards';
+import { validatePracticeRegionMeta, type InkReviewAnchor, type PracticeRegionMeta } from './review-model';
 
 export interface InkCustomData extends Record<string, unknown> {
   inkKind?: 'pen' | 'highlighter';
   inkRawPoints?: readonly [number, number][];
   inkRawPressures?: readonly number[];
   inkTape?: { version: 1; revealed?: boolean };
+  inkReview?: InkReviewAnchor;
   pageinkText?: TextReference;
   pageinkAnchor?: InkAnchor;
   pageinkCard?: CardReference;
@@ -28,7 +30,7 @@ export interface Page {
   template: PageTemplate;
   pdfPage?: number;
 }
-export interface Region extends Rect { id: string; pageId: string; title: string }
+export interface Region extends Rect { id: string; pageId: string; title: string; practice?: PracticeRegionMeta }
 export interface Asset { path: string; mimeType: string; created: number }
 export interface Manifest {
   format: 'drawing-local';
@@ -71,7 +73,10 @@ export function parseManifest(text: string): Manifest {
     ids.add(page.id);
   }
   if (value.mode === 'canvas' && value.pages.length !== 1) throw Error('无边画布只能包含一张无边画布。');
-  for (const region of value.regions) if (!region.id || typeof region.title !== 'string' || ![region.x,region.y,region.width,region.height].every(Number.isFinite) || region.width <= 0 || region.height <= 0) throw Error('文档区域参数损坏；原文件未修改。');
+  for (const region of value.regions) {
+    if (!region.id || typeof region.title !== 'string' || ![region.x,region.y,region.width,region.height].every(Number.isFinite) || region.width <= 0 || region.height <= 0) throw Error('文档区域参数损坏；原文件未修改。');
+    if (Object.hasOwn(region, 'practice')) region.practice = validatePracticeRegionMeta(region.practice, region.height);
+  }
   safePath(value.resourceDir);
   for (const path of Object.values(value.chunks)) safePath(path);
   for (const asset of Object.values(value.assets)) safePath(asset.path);

@@ -38,6 +38,7 @@ The editing kernel is Excalidraw 0.18.1 (MIT). Input, history and rendering patc
 | @mermaid-js/parser | 0.6.3 | MIT | [mermaid-js_parser-0.6.3-LICENSE](dist/licenses/mermaid-js_parser-0.6.3-LICENSE) |
 | @napi-rs/canvas | 0.1.100 | MIT | [napi-rs_canvas-0.1.100-LICENSE](dist/licenses/napi-rs_canvas-0.1.100-LICENSE) |
 | @napi-rs/canvas-linux-x64-gnu | 0.1.100 | MIT | [napi-rs_canvas-linux-x64-gnu-0.1.100-LICENSE](dist/licenses/napi-rs_canvas-linux-x64-gnu-0.1.100-LICENSE) |
+| @open-spaced-repetition/srs-kit | 1.0.1 | BSD-3-Clause | [open-spaced-repetition_srs-kit-1.0.1-LICENSE](dist/licenses/open-spaced-repetition_srs-kit-1.0.1-LICENSE) |
 | @pdf-lib/standard-fonts | 1.0.0 | MIT | [pdf-lib_standard-fonts-1.0.0-LICENSE.md](dist/licenses/pdf-lib_standard-fonts-1.0.0-LICENSE.md) |
 | pako | 1.0.11 | (MIT AND Zlib) | [pako-1.0.11-LICENSE](dist/licenses/pako-1.0.11-LICENSE) |
 | @pdf-lib/upng | 1.0.1 | MIT | [pdf-lib_upng-1.0.1-LICENSE](dist/licenses/pdf-lib_upng-1.0.1-LICENSE) |
@@ -297,6 +298,7 @@ The editing kernel is Excalidraw 0.18.1 (MIT). Input, history and rendering patc
 | tinyexec | 1.3.1 | MIT | [tinyexec-1.3.1-LICENSE](dist/licenses/tinyexec-1.3.1-LICENSE) |
 | to-regex-range | 5.0.1 | MIT | [to-regex-range-5.0.1-LICENSE](dist/licenses/to-regex-range-5.0.1-LICENSE) |
 | ts-dedent | 2.3.0 | MIT | [ts-dedent-2.3.0-LICENSE](dist/licenses/ts-dedent-2.3.0-LICENSE) |
+| ts-fsrs | 6.0.1 | MIT | [ts-fsrs-6.0.1-LICENSE](dist/licenses/ts-fsrs-6.0.1-LICENSE) |
 | tslib | 2.9.1 | 0BSD | [tslib-2.9.1-LICENSE.txt](dist/licenses/tslib-2.9.1-LICENSE.txt) |
 | tunnel-rat | 0.1.2 | MIT | [tunnel-rat-0.1.2-LICENSE](dist/licenses/tunnel-rat-0.1.2-LICENSE) |
 | unicode-properties | 1.4.1 | MIT | [unicode-properties-1.4.1-LICENSE](dist/licenses/unicode-properties-1.4.1-LICENSE) |

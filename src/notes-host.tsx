@@ -9,6 +9,9 @@ import { LibrarySearchState, NoteTarget, scanLibrary, SearchSegment } from './li
 
 const LIBRARY_VIEW = 'pageink-library';
 export interface NotesActions {
+  practiceStats: NonNullable<LibraryHost['practiceStats']>;
+  openPractice: NonNullable<LibraryHost['openPractice']>;
+  subscribePractice(listener: () => void): () => void;
   create(kind?: NoteCreateKind, folder?: string): Promise<void>;
   preview(entry: NoteEntry, signal: AbortSignal): Promise<{ image?: string; text?: string }>;
   createText(): void;
@@ -80,6 +83,8 @@ export class NotesHost extends Component implements LibraryHost {
   private get app() { return this.plugin.app; }
   run(task: () => unknown) { void Promise.resolve().then(task).catch(e => new Notice((e as Error).message)); }
   create = (kind?: NoteCreateKind, folder?: string) => this.actions.create(kind, folder);
+  practiceStats = (signal?: AbortSignal) => this.actions.practiceStats(signal);
+  openPractice = (mode?: 'due' | 'blind') => this.actions.openPractice(mode);
   preview = (entry: NoteEntry, signal: AbortSignal) => this.actions.preview(entry, signal);
   selectFolder = (path: string) => { this.selectedFolder = path; };
   folderName = () => this.app.vault.getName();
@@ -120,6 +125,7 @@ export class NotesHost extends Component implements LibraryHost {
   onload() {
     const { app, plugin } = this;
     plugin.registerView(LIBRARY_VIEW, leaf => new LibraryView(leaf, this));
+    this.register(this.actions.subscribePractice(() => this.changed()));
     plugin.addCommand({ id: 'open-library', name: '浏览当前文件夹', callback: () => this.run(() => this.openLibrary()) });
     plugin.addCommand({ id: 'search-library', name: '搜索笔记内容（含绘写与 PDF）', callback: () => this.run(() => this.openLibrary('/', true)) });
     plugin.addCommand({ id: 'quick-open', name: '快速打开笔记…', callback: () => this.quickOpen() });

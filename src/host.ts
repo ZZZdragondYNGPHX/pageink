@@ -3,6 +3,8 @@ import type { PreferenceStore } from './preferences';
 import type { ElementsLibraryStore } from './elements-library';
 import type { MixedHost } from './mixed-host';
 import type { CardsHost } from './cards-host';
+import type { PracticeLaunchFilter } from './practice-types';
+import type { PracticeAttempt, ReviewBackupPayload } from './review-model';
 
 /** Remembered viewport of one document on this device. */
 export interface ViewMemory { page?: string; dx: number; dy: number; zoom: number }
@@ -36,11 +38,20 @@ export interface WorkspaceActions {
   copyCurrentPageText(): void;
   selectCurrentPageText(): void;
   bookmarkCurrentView(): void;
+  openPracticeForDocument?(): void;
+  markSelectionForPractice?(): void;
 }
 
 /** Everything the workspace needs from Obsidian. Keeps UI code free of host APIs and testable. */
 export interface WorkspaceHost {
   isPreview?: boolean;
+  listConcepts?(): string[];
+  openPractice?(filter?: PracticeLaunchFilter): Promise<void>;
+  listPracticeAttempts?(reviewId: string): Promise<PracticeAttempt[]>;
+  linkPracticeConcept?(conceptPath: string, target: { page?: string; region?: string; title?: string }): Promise<void>;
+  practiceSummaryForDocument?(documentId: string): { total: number; due: number } | undefined;
+  onPracticeSummaryChange?(listener: () => void): () => void;
+  exportReviewBackup?(signal: AbortSignal): Promise<ReviewBackupPayload | undefined>;
   openInPane?(destination?: 'tab' | 'split'): Promise<void>;
   hoverLink?(event: MouseEvent, targetEl: HTMLElement, linktext: string): void;
   backlinks?(): readonly BacklinkEntry[];
