@@ -672,6 +672,7 @@ export default class DrawingPlugin extends Plugin {
   private ribbonIcon?: HTMLElement;
   private importingPdf = false;
   private restoringPackage = false;
+  private activeFileInput?: HTMLInputElement;
   dragContext?: { file: TFile; subpath: string; alias: string; embed: boolean; link: string };
   io = new VaultIO(this);
   unsavedSessions = new Map<string, Session>();
@@ -994,9 +995,27 @@ export default class DrawingPlugin extends Plugin {
     if (!this.app.vault.getFiles().some(f => f.extension === 'pdf')) { new Notice('库中还没有 PDF。可以用「导入 PDF」从设备中选择。'); return; }
     new PdfPicker(this, '选择要批注的 PDF', file => this.importPdf(file.basename, undefined, file)).open();
   }
+  onunload() { this.clearFileInput(); }
+  private clearFileInput() {
+    const input = this.activeFileInput;
+    if (!input) return;
+    input.onchange = null;
+    input.oncancel = null;
+    input.remove();
+    this.activeFileInput = undefined;
+  }
   chooseFile(accept: string, callback: (file: File) => Promise<void>) {
-    const input = createEl('input'); input.type = 'file'; input.accept = accept;
-    input.onchange = () => { if (input.files?.[0]) void callback(input.files[0]).catch((e: Error) => new Notice(e.message)); }; input.click();
+    this.clearFileInput();
+    const input = activeDocument.body.createEl('input', { type: 'file', cls: 'ink-file-input', attr: { accept, 'aria-hidden': 'true' } });
+    input.tabIndex = -1;
+    this.activeFileInput = input;
+    input.onchange = () => {
+      const file = input.files?.[0];
+      this.clearFileInput();
+      if (file) void callback(file).catch((error: Error) => new Notice(error.message));
+    };
+    input.oncancel = () => this.clearFileInput();
+    input.click();
   }
   async restorePackage(file: File) {
     if (this.restoringPackage) { new Notice('正在恢复中，请稍候'); return; }

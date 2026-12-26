@@ -24,7 +24,7 @@ export class Session {
   private generation = 0;
   private dirtySince?: number;
   private writing = new Set<string>();
-  private acceptingFiles = new Map<string, Promise<void>>();
+  private acceptingFiles = new Map<string, Promise<boolean>>();
   /** Editors that hold unflushed kernel state, keyed by owner (e.g. body, scratch). */
   flushers = new Map<string, () => Promise<void>>();
   /** Predicates for surfaces that mounted editors keep in memory. */
@@ -155,21 +155,32 @@ export class Session {
     this.surfaces.delete(id); this.trackers.delete(id);
     this.pruneFiles();
   }
-  async acceptFiles(files: BinaryFiles) {
+  async acceptFiles(files: BinaryFiles, shouldCommit?: () => boolean): Promise<boolean> {
     for (const [id, file] of Object.entries(files)) {
-      if (this.manifest.assets[id]) continue;
-      const inflight = this.acceptingFiles.get(id);
-      if (inflight) { await inflight; continue; }
-      const job = (async () => {
-        const dir = `${this.manifest.resourceDir}/assets`; await ensureDir(this.store.io, dir);
-        const path = `${dir}/${uid()}.bin`;
-        await this.store.io.writeBinary(path, dataUrlBytes(file.dataURL));
-        this.manifest.assets[id] = { path, mimeType: file.mimeType, created: file.created }; this.files[id] = file;
-        this.metadataChanged();
-      })();
-      this.acceptingFiles.set(id, job);
-      try { await job; } finally { if (this.acceptingFiles.get(id) === job) this.acceptingFiles.delete(id); }
+      while (!this.manifest.assets[id]) {
+        if (shouldCommit && !shouldCommit()) return false;
+        const inflight = this.acceptingFiles.get(id);
+        if (inflight) { await inflight; continue; }
+        const job = (async () => {
+          const dir = `${this.manifest.resourceDir}/assets`; await ensureDir(this.store.io, dir);
+          const path = `${dir}/${uid()}.bin`;
+          if (shouldCommit && !shouldCommit()) return false;
+          await this.store.io.writeBinary(path, dataUrlBytes(file.dataURL));
+          if (shouldCommit && !shouldCommit()) {
+            await this.store.io.remove(path).catch(() => {});
+            return false;
+          }
+          this.manifest.assets[id] = { path, mimeType: file.mimeType, created: file.created }; this.files[id] = file;
+          this.metadataChanged();
+          return true;
+        })();
+        this.acceptingFiles.set(id, job);
+        try { if (!await job) return false; } finally { if (this.acceptingFiles.get(id) === job) this.acceptingFiles.delete(id); }
+        break;
+      }
+      if (shouldCommit && !shouldCommit()) return false;
     }
+    return true;
   }
   async save(): Promise<void> {
     window.clearTimeout(this.timer);

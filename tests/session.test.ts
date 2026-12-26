@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { imageFile } from '../src/binary';
 import { Session } from '../src/session';
 import { DocumentStore, FileIO } from '../src/storage';
 import { newManifest, Element } from '../src/model';
@@ -41,6 +42,25 @@ function autosaveSession() {
   return { session, store, commits };
 }
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+
+test('acceptFiles removes the binary without registering it when cancelled during write', async () => {
+  const { session, store } = autosaveSession();
+  let active = true, written = '', removed = '';
+  store.io.exists = async () => true;
+  store.io.writeBinary = async path => {
+    written = path;
+    await settle();
+    active = false;
+  };
+  store.io.remove = async path => { removed = path; };
+  const file = imageFile('photo', 'data:image/png;base64,AQ==', 'image/png');
+  assert.equal(await session.acceptFiles({ photo: file }, () => active), false);
+  assert.match(written, /\.bin$/);
+  assert.equal(removed, written);
+  assert.equal(session.manifest.assets.photo, undefined);
+  assert.equal(session.files.photo, undefined);
+  assert.equal(session.metadataDirty, false);
+});
 
 test('autosave waits three idle minutes, batches strokes and leaves undo immediate', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });

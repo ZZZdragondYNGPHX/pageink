@@ -3,6 +3,15 @@
 .ink-react-root { width: 100%; height: 100%; }
 .ink-host-action.ink-host-action-hidden { display: none; }
 .ink-host-action.is-active { color: var(--interactive-accent); background: var(--background-modifier-hover); }
+.ink-file-input {
+  position: fixed;
+  left: -9999px;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
 .ink-workspace, .ink-host-modal, .ink-embed {
   --ink-accent: var(--interactive-accent, #6554c0);
   --ink-accent-soft: color-mix(in srgb, var(--ink-accent) 14%, transparent);

@@ -566,8 +566,9 @@ export const InkCanvas = React.memo(React.forwardRef<CanvasHandle | null, Props>
     if (!api || !elements.length) return;
     const box = bounds(elements)!, [cx, cy] = at ?? center();
     const copies = cloneElements(elements, cx - (box.x + box.width / 2), cy - (box.y + box.height / 2)).map(e => ({ ...e, index: null }));
-    api.addFiles(Object.values(session.files));
     api.updateScene({ elements: [...api.getSceneElementsIncludingDeleted(), ...copies], appState: { selectedElementIds: Object.fromEntries(copies.filter(e => !(e.type === 'text' && e.containerId)).map(e => [e.id, true])) }, captureUpdate: NEVER });
+    // Excalidraw scans the current scene for uncached images during addFiles.
+    api.addFiles(Object.values(session.files));
     await flush();
   }
   async function appendElements(elements: readonly Element[]) {

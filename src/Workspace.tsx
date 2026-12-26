@@ -13,7 +13,7 @@ import { isImeComposing, Popover, Menu, MenuEntry, radioKeys, Segmented, Swatche
 import { ToolShelf, SHORTCUTS } from './Toolbar';
 import { ToolDock, type WritingSignal } from './ToolDock';
 import type { InkApi } from './kernel-api';
-import { imageFile, readDataURL } from './binary';
+import { detectImageMime, imageFile, loadImageDimensions, readDataURL } from './binary';
 import { BacklinkList, BookmarkList, OutlineList, PageList, SearchPanel, SidebarTabs } from './Sidebar';
 import { ScratchWindow } from './Scratch';
 import { PEN_COLORS, PEN_WIDTHS, Preferences, SHAPE_FILLS, SidebarTab, ToolId } from './preferences';
@@ -113,6 +113,7 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
   const [bodyLayer, setBodyLayer] = useState<HTMLDivElement | null>(null);
   const topRightAnchor = useRef<HTMLSpanElement>(null);
   const hoverAnchorHost = useRef<HTMLSpanElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
   const area = useRef<HTMLDivElement>(null), canvasArea = useRef<HTMLElement>(null), [areaSize, setAreaSize] = useState({ width: 800, height: 600 });
   const [tool, setToolState] = useState<ToolId>(() => prefs.tool === 'capture' && !pdf ? 'pen' : prefs.tool);
   const [marquee, setMarquee] = useState<CanvasTool['marquee'] | null>(null);
@@ -1037,27 +1038,69 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
   });
 
   // ---------- images & clipboard ----------
+  function waitForViewport(handle: CanvasHandle, timeoutMs = 2000): Promise<View> {
+    const current = handle.views.get();
+    if (current.width > 0 && current.height > 0) return Promise.resolve(current);
+    return new Promise(resolve => {
+      let settled = false;
+      let timer = 0;
+      let unsubscribe = () => {};
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        unsubscribe();
+        resolve(handle.views.get());
+      };
+      unsubscribe = handle.views.subscribe(() => {
+        const next = handle.views.get();
+        if (!mounted.current || (next.width > 0 && next.height > 0)) finish();
+      });
+      if (!mounted.current) { finish(); return; }
+      const latest = handle.views.get();
+      if (latest.width > 0 && latest.height > 0) { finish(); return; }
+      timer = window.setTimeout(finish, timeoutMs);
+    });
+  }
   async function insertImageBlob(file: Blob, surface: 'body' | 'scratch' = 'body', at?: ScenePoint) {
-    if (clipboardBusy.current) return;
-    if (surface === 'body' && (readingRef.current || !body.current)) return;
+    if (clipboardBusy.current) {
+      toast.show({ kind: 'info', message: '正在导入图片，请稍候' });
+      return;
+    }
+    if (surface === 'body' && readingRef.current) return;
+    if (surface === 'scratch' && !scratchOpenRef.current) return;
+    const isTargetActive = () => mounted.current && !(surface === 'body' && readingRef.current) && !(surface === 'scratch' && !scratchOpenRef.current);
+    if (surface === 'body' && !body.current) throw Error('画布尚未就绪，请稍后重试。');
     clipboardBusy.current = true;
+    let progressId: number | undefined;
+    const progressTimer = window.setTimeout(() => {
+      if (mounted.current) progressId = toast.show({ kind: 'progress', message: '正在导入图片…' });
+    }, 150);
     try {
       const targetHandle = surface === 'scratch' ? await scratchHandle() : body.current;
-      if (!targetHandle || !mounted.current || (surface === 'body' && readingRef.current) || (surface === 'scratch' && !scratchOpenRef.current)) return;
-      const dataURL = await readDataURL(file);
-      const image = new Image(); image.src = dataURL; await image.decode();
-      if (!mounted.current || (surface === 'body' && readingRef.current) || (surface === 'scratch' && !scratchOpenRef.current)) return;
-      const v = targetHandle.views.get();
-      if (v.width <= 0 || v.height <= 0 || image.naturalWidth <= 0 || image.naturalHeight <= 0) return;
-      const fit = Math.min(1, (v.width / v.zoom) * 0.6 / image.naturalWidth, (v.height / v.zoom) * 0.6 / image.naturalHeight);
-      const placeAt = at ?? targetHandle.center();
+      if (!isTargetActive()) return;
+      if (!targetHandle) throw Error('画布尚未就绪，请稍后重试。');
+      const mimeType = await detectImageMime(file);
+      const typedBlob = file.type === mimeType ? file : new Blob([file], { type: mimeType });
+      const dataURL = await readDataURL(typedBlob);
       const id = uid();
-      const imgFile = imageFile(id, dataURL, file.type || 'image/png');
-      const elements = convertToExcalidrawElements([{ type: 'image', x: 0, y: 0, width: image.naturalWidth * fit, height: image.naturalHeight * fit, fileId: id as NonNullable<Extract<Element, { type: 'image' }>['fileId']> }]);
-      targetHandle.api.addFiles([imgFile]);
+      const imgFile = imageFile(id, dataURL, mimeType);
+      const { width: naturalWidth, height: naturalHeight } = await loadImageDimensions(dataURL);
+      if (!isTargetActive()) return;
+      const v = await waitForViewport(targetHandle);
+      if (!isTargetActive()) return;
+      if (v.width <= 0 || v.height <= 0) throw Error('画布视图尚未恢复，请重试。');
+      if (!await session.acceptFiles({ [id]: imgFile }, isTargetActive)) return;
+      const fit = Math.min(1, (v.width / v.zoom) * 0.6 / naturalWidth, (v.height / v.zoom) * 0.6 / naturalHeight);
+      const placeAt = at ?? targetHandle.center();
+      const elements = convertToExcalidrawElements([{ type: 'image', x: 0, y: 0, width: naturalWidth * fit, height: naturalHeight * fit, fileId: id as NonNullable<Extract<Element, { type: 'image' }>['fileId']> }]);
       await targetHandle.insert(elements, placeAt);
       if (surface === 'body' && !readingRef.current) setTool('select');
-    } finally { clipboardBusy.current = false; }
+    } finally {
+      window.clearTimeout(progressTimer);
+      if (progressId !== undefined) toast.dismiss(progressId);
+      clipboardBusy.current = false;
+    }
   }
   const canAcceptDrop = (dt: DataTransfer | null) => {
     if (!dt || isPreview || (reading && !scratchOpen) || resolving || editingCard || practiceDialog) return false;
@@ -1107,6 +1150,7 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
         const item = items[i];
         const offsetAt: ScenePoint | undefined = bodyDropAt ? [bodyDropAt[0] + i * 24, bodyDropAt[1] + i * 24] : undefined;
         if (item.kind === 'image') {
+          if (!mounted.current || (targetSurface === 'body' && readingRef.current) || (targetSurface === 'scratch' && !scratchOpenRef.current)) break;
           await insertImageBlob(item.file, targetSurface, targetSurface === 'body' ? offsetAt : undefined);
           continue;
         }
@@ -1202,13 +1246,23 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
   };
   function chooseImage() {
     if (readingRef.current && !scratchOpenRef.current) return;
-    const input = createEl('input'); input.type = 'file'; input.accept = 'image/png,image/jpeg,image/webp,image/gif';
-    input.onchange = () => run(async () => {
-      const file = input.files?.[0]; if (!file) return;
-      if (readingRef.current && !scratchOpenRef.current) return;
-      await insertImageBlob(file, readingRef.current && scratchOpenRef.current ? 'scratch' : 'body');
-    });
+    if (clipboardBusy.current) {
+      toast.show({ kind: 'info', message: '正在导入图片，请稍候' });
+      return;
+    }
+    const input = imageInputRef.current;
+    if (!input) {
+      toast.show({ kind: 'error', message: '图片选择器尚未就绪，请重试。' });
+      return;
+    }
+    input.value = '';
     input.click();
+  }
+  function handleImageInputChange(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = '';
+    if (!file || (readingRef.current && !scratchOpenRef.current)) return;
+    run(() => insertImageBlob(file, readingRef.current && scratchOpenRef.current ? 'scratch' : 'body'));
   }
   function copySelectedToClipboard(surface: 'body' | 'scratch' = 'body') {
     const handle = surface === 'scratch' ? scratchReady.current : body.current;
@@ -1569,6 +1623,7 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
 
   return <LayerContext.Provider value={layer}>
     <div ref={setLayer} tabIndex={-1} className={`ink-workspace ink-mode-${manifest.mode}${focus ? ' is-focus' : ''}${reading ? ' is-reading' : ''}${sidebarVisible ? ' has-sidebar' : ''}`} onKeyDownCapture={onKeyDown} onPasteCapture={onPaste}>
+      <input ref={imageInputRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" className="ink-file-input" tabIndex={-1} aria-hidden="true" onChange={handleImageInputChange}/>
       {session.conflictPath && <div className="ink-banner is-warning" role="alert"><InkIcon name="warning"/><span><strong>这个笔记在别处被修改过。</strong>你的内容已安全保留，自动保存已暂停。两种选择都不会丢失任何一方的内容。</span>
         <span className="ink-banner-actions">{([[true, '继续编辑我的版本（副本）'], [false, '打开外部版本']] as const).map(([copy, label]) =>
           <button key={label} type="button" disabled={resolving} onClick={() => run(async () => { setResolving(true); try { await host.resolveConflict(copy); } finally { setResolving(false); } })}>{label}</button>)}</span></div>}
