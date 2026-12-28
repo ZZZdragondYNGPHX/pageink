@@ -23,6 +23,13 @@ import type { LassoFilter } from './preferences';
 
 export type KernelTool = 'freedraw' | 'selection' | 'hand' | 'text' | 'rectangle' | 'ellipse' | 'diamond' | 'line' | 'arrow';
 export type MarqueePurpose = 'select' | 'capture' | 'bookmark';
+export interface CanvasContextMenuEvent {
+  clientX: number;
+  clientY: number;
+  screen: ScenePoint;
+  scene: ScenePoint;
+  source: 'touch' | 'mouse';
+}
 export interface CanvasTool {
   kernel: KernelTool; color: string; width: number; opacity: number; fontSize: number; pressure: boolean;
   inkKind?: 'pen' | 'highlighter';
@@ -100,6 +107,7 @@ interface Props {
   onSelection?: (selection: SelectionInfo | null) => void;
   onMarquee?: (points: ScenePoint[], purpose: MarqueePurpose) => void;
   onGesture?: (gesture: 'undo' | 'redo') => void;
+  onContextMenu?: (event: CanvasContextMenuEvent) => void;
   onAddPage?: () => void;
   onViewChange?: () => void;
   onCardEdit?: (element: Element) => void;
@@ -112,6 +120,7 @@ interface Props {
 }
 const SCRATCH_PAGE: Page = { id: 'scratch', width: 1, height: 1, margins: { top: 0, right: 0, bottom: 0, left: 0 }, template: 'blank' };
 const NEVER = CaptureUpdateAction.NEVER;
+const editingTarget = (target: EventTarget | null) => (target as HTMLElement | null)?.closest('input, textarea, select, [contenteditable="true"]');
 export const selectedContent = (api: ExcalidrawImperativeAPI): Element[] => {
   const ids = api.getAppState().selectedElementIds;
   const elements: readonly Element[] = api.getSceneElements();
@@ -510,9 +519,14 @@ export const InkCanvas = React.memo(React.forwardRef<CanvasHandle | null, Props>
   useEffect(() => { if (!lassoFlash) return; const t = window.setTimeout(() => setLassoFlash(null), 650); return () => window.clearTimeout(t); }, [lassoFlash]);
 
   // ---------- selection reporting ----------
+  const handlesContextMenu = !props.readOnly && !!props.onContextMenu && !!api && !tool.marquee;
   const selectionFrame = useRef(0), lastSelection = useRef<unknown>(null), hadSelection = useRef(false);
   const onKernelChange = (_elements: readonly unknown[], appState: AppState) => {
     if (!ready.current) return;
+    // The kernel's independent 500 ms selection timer can fire even after we cancel a hold.
+    if (appState.contextMenu && handlesContextMenu && !busy.current) {
+      api.updateScene({ appState: { contextMenu: null }, captureUpdate: NEVER });
+    }
     window.clearTimeout(timer.current);
     if (!appState.editingTextElement && !appState.newElement && !appState.isResizing && !appState.isRotating && !appState.selectedElementsAreBeingDragged) {
       timer.current = window.setTimeout(() => void flush().catch(() => {}), 500);
@@ -673,7 +687,9 @@ export const InkCanvas = React.memo(React.forwardRef<CanvasHandle | null, Props>
   const touchFrame = useRef(0);
   const touchBox = useRef<{ left: number; top: number } | null>(null);
   const lastTouchTime = useRef(0);
-  const lastPenTime = useRef(0);
+  const lastPenTime = useRef(-Infinity);
+  const lastTouchContextMenuTime = useRef(-Infinity);
+  const menuHold = useRef<{ id: number; clientX: number; clientY: number; timer: number; ringTimer: number } | null>(null);
   const gesture = useRef<{ fingers: number; started: number; travel: number; samples: { t: number; x: number; y: number }[] } | null>(null);
   const inertia = useRef(0);
   const penDown = useRef(false), erasing = useRef<number | null>(null), lastErase = useRef<ScenePoint>();
@@ -695,11 +711,47 @@ export const InkCanvas = React.memo(React.forwardRef<CanvasHandle | null, Props>
   const drawsWith = (event: React.PointerEvent) => event.pointerType !== 'touch' || props.fingerDraws;
   const staticCanvas = () => root.current?.querySelector<HTMLCanvasElement>('canvas.static');
 
+  function cancelMenuHold() {
+    const hold = menuHold.current;
+    if (!hold) return;
+    window.clearTimeout(hold.timer);
+    window.clearTimeout(hold.ringTimer);
+    menuHold.current = null;
+    updateHoldRing(null);
+  }
   function cancelHolds() {
+    cancelMenuHold();
     drawHoldGen.current++;
     if (loopHold.current) { window.clearTimeout(loopHold.current.timer); window.clearTimeout(loopHold.current.ringTimer); loopHold.current = null; }
     if (drawHold.current) { window.clearTimeout(drawHold.current.timer); window.clearTimeout(drawHold.current.ringTimer); drawHold.current = null; }
     updateHoldRing(null);
+  }
+
+  function openContextMenu(clientX: number, clientY: number, source: CanvasContextMenuEvent['source']) {
+    if (!api || !root.current) return;
+    const screen = localClient(clientX, clientY), s = api.getAppState();
+    const scene: ScenePoint = [screen[0] / s.zoom.value - s.scrollX, screen[1] / s.zoom.value - s.scrollY];
+    latest.current.onContextMenu?.({ clientX, clientY, screen, scene, source });
+  }
+  const allowMenuHold = handlesContextMenu && !tool.erase && !tool.space && !tool.tape &&
+    (!props.fingerDraws || effectiveKernel === 'selection' || effectiveKernel === 'hand');
+  useEffect(() => { if (!allowMenuHold) cancelMenuHold(); }, [allowMenuHold]);
+
+  function startMenuHold(event: React.PointerEvent) {
+    if (!allowMenuHold || busy.current || penDown.current || performance.now() - lastPenTime.current < 350 || editingTarget(event.target)) return;
+    const { pointerId, clientX, clientY } = event;
+    const ringTimer = window.setTimeout(() => {
+      const [x, y] = localClient(clientX, clientY);
+      updateHoldRing({ x, y });
+    }, 150);
+    const timer = window.setTimeout(() => {
+      cancelMenuHold();
+      if (busy.current || penDown.current || performance.now() - lastPenTime.current < 350) return;
+      lastTouchContextMenuTime.current = performance.now();
+      if (!props.fingerDraws) clearTouches();
+      openContextMenu(clientX, clientY, 'touch');
+    }, 460);
+    menuHold.current = { id: pointerId, clientX, clientY, timer, ringTimer };
   }
 
   function flashLassoPolygon(scenePolygon: readonly ScenePoint[]) {
@@ -1046,6 +1098,7 @@ export const InkCanvas = React.memo(React.forwardRef<CanvasHandle | null, Props>
   }
   const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     window.cancelAnimationFrame(inertia.current);
+    cancelMenuHold();
     if (busy.current) { event.stopPropagation(); event.preventDefault(); return; }
     if (event.pointerType === 'touch') {
       if (penDown.current) { event.stopPropagation(); event.preventDefault(); return; }
@@ -1076,6 +1129,7 @@ export const InkCanvas = React.memo(React.forwardRef<CanvasHandle | null, Props>
       const g = gesture.current;
       if (!g) gesture.current = { fingers: 1, started: performance.now(), travel: 0, samples: [{ t: performance.now(), x: event.clientX, y: event.clientY }] };
       else g.fingers = Math.max(g.fingers, touches.current.size);
+      if (touches.current.size === 1) startMenuHold(event);
       return;
     }
     penDown.current = event.pointerType === 'pen';
@@ -1083,6 +1137,8 @@ export const InkCanvas = React.memo(React.forwardRef<CanvasHandle | null, Props>
     if (!api || !drawsWith(event) || event.button > 0) return;
     if (props.readOnly) return;
     cancelHolds();
+    // Finger drawing belongs to the kernel, so only the primary touch can arm a hold.
+    if (event.pointerType === 'touch' && event.isPrimary) startMenuHold(event);
     gestureClaimed.current = null;
     finishScribble();
     window.clearTimeout(timer.current);
@@ -1169,6 +1225,8 @@ export const InkCanvas = React.memo(React.forwardRef<CanvasHandle | null, Props>
   const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.pointerType === 'pen') lastPenTime.current = performance.now();
     if (event.pointerType === 'touch' && penDown.current) { event.stopPropagation(); return; }
+    const hold = menuHold.current;
+    if (hold?.id === event.pointerId && Math.hypot(event.clientX - hold.clientX, event.clientY - hold.clientY) > 8) cancelMenuHold();
     const stroke = scribble.current;
     if (stroke?.id === event.pointerId && !stroke.finished && performance.now() - stroke.started > 2200) scribble.current = null;
     if (tool.erase && event.pointerType !== 'touch' && eraserCursor.current) {
@@ -1179,7 +1237,7 @@ export const InkCanvas = React.memo(React.forwardRef<CanvasHandle | null, Props>
     const old = touches.current.get(event.pointerId);
     if (old) {
       event.stopPropagation();
-      cancelHolds();
+      if (!menuHold.current) cancelHolds();
       if (!api) return;
       lastTouchTime.current = performance.now();
       const g = gesture.current!;
@@ -1267,6 +1325,7 @@ export const InkCanvas = React.memo(React.forwardRef<CanvasHandle | null, Props>
     }
   };
   const finishTouch = (event: React.PointerEvent<HTMLDivElement>) => {
+    cancelMenuHold();
     event.stopPropagation();
     lastTouchTime.current = performance.now();
     window.cancelAnimationFrame(touchFrame.current);
@@ -1391,6 +1450,14 @@ export const InkCanvas = React.memo(React.forwardRef<CanvasHandle | null, Props>
   const nightPaper = kind === 'pages' && !!props.nightPaper;
   const marqueeMode = tool.marquee ? ` is-marquee` : '';
   return <div ref={root} className={`ink-editor ink-editor-${kind}${tool.erase ? ' is-erasing' : ''}${tool.space ? ' is-space' : ''}${marqueeMode}${dark ? ' is-dark' : ''}${nightPaper ? ' is-night-paper' : ''}`} data-pressure={tool.pressure ? 'physical' : 'fixed'} data-ink-kind={tool.inkKind ?? ''} data-stabilize={tool.stabilize ?? 0}
+    onContextMenuCapture={event => {
+      if (performance.now() - lastTouchContextMenuTime.current < 800) {
+        event.preventDefault(); event.stopPropagation(); return;
+      }
+      if (!handlesContextMenu || busy.current || editingTarget(event.target)) return;
+      event.preventDefault(); event.stopPropagation();
+      openContextMenu(event.clientX, event.clientY, 'mouse');
+    }}
     onDoubleClickCapture={event => {
       if (!api || props.readOnly || !latest.current.onCardEdit || tool.marquee || tool.erase || tool.kernel !== 'selection') return;
       const box = root.current!.getBoundingClientRect(), s = api.getAppState(), x = (event.clientX - box.left) / s.zoom.value - s.scrollX, y = (event.clientY - box.top) / s.zoom.value - s.scrollY;
@@ -1405,7 +1472,7 @@ export const InkCanvas = React.memo(React.forwardRef<CanvasHandle | null, Props>
     onLostPointerCapture={event => {
       const hadToolDrag = spaceDrag.current?.id === event.pointerId || tapeDrag.current?.id === event.pointerId || rulerDrag.current?.id === event.pointerId || erasing.current === event.pointerId || marquee.current?.id === event.pointerId;
       if (event.pointerType === 'pen') { penDown.current = false; lastPenTime.current = performance.now(); }
-      if (loopHold.current?.id === event.pointerId || drawHold.current?.id === event.pointerId) cancelHolds();
+      if (menuHold.current?.id === event.pointerId || loopHold.current?.id === event.pointerId || drawHold.current?.id === event.pointerId) cancelHolds();
       if (touches.current.has(event.pointerId)) {
         window.cancelAnimationFrame(touchFrame.current);
         flushTouchGesture();
@@ -1448,7 +1515,8 @@ export const InkCanvas = React.memo(React.forwardRef<CanvasHandle | null, Props>
   a.tool.strokeStyle === b.tool.strokeStyle && a.tool.fillColor === b.tool.fillColor && a.tool.stabilize === b.tool.stabilize &&
   a.tool.scribble === b.tool.scribble && a.tool.circleLasso === b.tool.circleLasso && a.tool.holdToShape === b.tool.holdToShape && a.tool.lassoFilter === b.tool.lassoFilter &&
   a.tool.erase?.whole === b.tool.erase?.whole && a.tool.erase?.radius === b.tool.erase?.radius && a.tool.erase?.highlighterOnly === b.tool.erase?.highlighterOnly &&
-  a.tool.marquee?.shape === b.tool.marquee?.shape && a.tool.marquee?.purpose === b.tool.marquee?.purpose && a.tool.marquee?.filter === b.tool.marquee?.filter && !!a.onAddPage === !!b.onAddPage);
+  a.tool.marquee?.shape === b.tool.marquee?.shape && a.tool.marquee?.purpose === b.tool.marquee?.purpose && a.tool.marquee?.filter === b.tool.marquee?.filter &&
+  !!a.onAddPage === !!b.onAddPage && !!a.onContextMenu === !!b.onContextMenu);
 
 function createShapeElement(shape: RecognizedShape, template: { strokeColor: string; strokeWidth: number; opacity: number }, inkKind?: 'pen' | 'highlighter'): Element[] {
   const customData = inkKind ? { inkKind } : undefined;

@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
 import { convertToExcalidrawElements } from '@excalidraw/excalidraw';
-import { InkCanvas, CanvasHandle, CanvasTool, SelectionInfo, ZoomAction } from './InkCanvas';
+import { InkCanvas, CanvasHandle, CanvasTool, CanvasContextMenuEvent, SelectionInfo, ZoomAction } from './InkCanvas';
 import { Session } from './session';
 import { PdfService } from './pdf';
 import { Element, Margins, Page, Rect, Region, newPage, uid, PageTemplate } from './model';
@@ -26,6 +26,7 @@ import { formatInkSubpath } from './notes';
 import { MixedPanel } from './MixedPanel';
 import { detachParagraph, moveParagraph, reflowParagraphs, revised, textReference, type TextReference } from './mixed';
 import { preserveText, projectParagraph } from './mixed-render';
+import { wrapParagraph } from './text-layout';
 import type { SourceParagraph } from './mixed-host';
 import { cardReference, cardText } from './cards';
 import { WHOLE_PAGE_REGION } from './cards-host';
@@ -33,7 +34,8 @@ import { connectCards, inkCard, refreshTextCards, textCard } from './cards-rende
 import { CardEditor, CardsPanel } from './CardsPanel';
 import { LayersPanel } from './LayersPanel';
 import { groupElements, insertVerticalSpace, LayerOrderAction, reorderElements, restyleElements, setElementsLocked, ungroupElements } from './layers';
-import { copyInkClipboard, prepareClipboardForSession, readInkClipboard } from './clipboard';
+import { copyInkClipboard, prepareClipboardForSession, readInkClipboard, readSystemClipboard, resolveClipboardTransfer, type ClipboardPayload, type ParsedClipboardContent } from './clipboard';
+import { isolateFloatingInput } from './pointer-input';
 import { ZoomBoxOverlay, ZoomWindow } from './ZoomWindow';
 import { advanceZoomBox, clampZoomBox, newlineZoomBox, zoomBoxSize, ZoomFactor } from './zoom-window';
 import { ElementsPanel } from './ElementsPanel';
@@ -48,6 +50,10 @@ import { renderArea } from './preview';
 
 export interface WorkspaceProps { session: Session; pdf?: PdfService; host: WorkspaceHost }
 type PopoverId = 'export' | 'insert' | 'toolbox' | 'page-settings' | 'zoom' | 'scratch-zoom' | 'jump' | 'page-menu' | 'bookmark-menu' | 'selection-color' | 'selection-layers' | 'selection-more' | 'pdf-text' | 'mixed' | 'cards' | 'layers' | 'elements';
+type CanvasOverlayState =
+  | { kind: 'context-bar'; surface: 'body' | 'scratch'; screen: ScenePoint; scene: ScenePoint; clientX: number; clientY: number }
+  | { kind: 'quick-text'; surface: 'body' | 'scratch'; screen: ScenePoint; scene: ScenePoint }
+  | { kind: 'fallback-paste'; surface: 'body' | 'scratch'; at?: ScenePoint; anchorPoint?: { clientX: number; clientY: number }; hasStoredInk: boolean };
 const SHAPE_LABELS: Record<'line' | 'arrow' | 'rectangle' | 'ellipse' | 'diamond', string> = { line: '直线', arrow: '箭头', rectangle: '矩形', ellipse: '椭圆', diamond: '菱形' };
 
 /** Kernel settings for a tool; a pending bookmark marquee temporarily overrides the tool. */
@@ -168,6 +174,8 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
   const [textBusy, setTextBusy] = useState(false);
   const textTask = useRef(false);
   const [editingCard, setEditingCard] = useState<{ root: Element; source: SourceParagraph; reference: TextReference } | null>(null);
+  const [canvasOverlay, setCanvasOverlay] = useState<CanvasOverlayState | null>(null);
+  const pendingImageTarget = useRef<{ surface: 'body' | 'scratch'; at?: ScenePoint } | null>(null);
   const [paper, setPaper] = useState<NonNullable<PdfExportOptions['paper']>>('original');
   const [pdfText, setPdfText] = useState({ page: 1, text: '', loading: false });
   const writingMaskRef = useRef({ body: false, scratch: false, zoom: false });
@@ -218,7 +226,7 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
     if (!win) return;
     const onGlobalEscape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || isImeComposing(event) || event.defaultPrevented) return;
-      if (layer.querySelector('.ink-popover, .ink-card-editor, .ink-practice-dialog') || doc.querySelector('.modal-container')) return;
+      if (layer.querySelector('.ink-popover, .ink-card-editor, .ink-practice-dialog, .ink-context-bar, .ink-quick-card') || doc.querySelector('.modal-container')) return;
       const leaf = layer.closest('.workspace-leaf');
       if (leaf && !leaf.classList.contains('mod-active')) return;
       const active = doc.activeElement as HTMLElement | null;
@@ -232,6 +240,21 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
     win.addEventListener('keydown', onGlobalEscape);
     return () => win.removeEventListener('keydown', onGlobalEscape);
   }, [layer, marquee, ruler, zoomWindowOpen]);
+
+  useEffect(() => {
+    if (!canvasOverlay) return;
+    if (resolving || editingCard || practiceDialog || isPreview || marquee) {
+      setCanvasOverlay(null);
+      return;
+    }
+    if (canvasOverlay.surface === 'body' && reading) {
+      setCanvasOverlay(null);
+      return;
+    }
+    if (canvasOverlay.surface === 'scratch' && !scratchOpen) {
+      setCanvasOverlay(null);
+    }
+  }, [canvasOverlay, resolving, editingCard, practiceDialog, isPreview, marquee, reading, scratchOpen]);
 
   const enqueue = <T,>(surface: 'body' | 'scratch', task: () => Promise<T>): Promise<T> => {
     const ref = surface === 'scratch' ? scratchQueue : bodyQueue;
@@ -1038,6 +1061,8 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
   });
 
   // ---------- images & clipboard ----------
+  const isSurfaceActive = (surface: 'body' | 'scratch') =>
+    mounted.current && (surface === 'body' ? !readingRef.current : scratchOpenRef.current);
   function waitForViewport(handle: CanvasHandle, timeoutMs = 2000): Promise<View> {
     const current = handle.views.get();
     if (current.width > 0 && current.height > 0) return Promise.resolve(current);
@@ -1062,14 +1087,12 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
       timer = window.setTimeout(finish, timeoutMs);
     });
   }
-  async function insertImageBlob(file: Blob, surface: 'body' | 'scratch' = 'body', at?: ScenePoint) {
+  async function insertImageBlob(file: Blob, surface: 'body' | 'scratch' = 'body', at?: ScenePoint): Promise<boolean> {
     if (clipboardBusy.current) {
       toast.show({ kind: 'info', message: '正在导入图片，请稍候' });
-      return;
+      return false;
     }
-    if (surface === 'body' && readingRef.current) return;
-    if (surface === 'scratch' && !scratchOpenRef.current) return;
-    const isTargetActive = () => mounted.current && !(surface === 'body' && readingRef.current) && !(surface === 'scratch' && !scratchOpenRef.current);
+    if (!isSurfaceActive(surface)) return false;
     if (surface === 'body' && !body.current) throw Error('画布尚未就绪，请稍后重试。');
     clipboardBusy.current = true;
     let progressId: number | undefined;
@@ -1078,7 +1101,7 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
     }, 150);
     try {
       const targetHandle = surface === 'scratch' ? await scratchHandle() : body.current;
-      if (!isTargetActive()) return;
+      if (!isSurfaceActive(surface)) return false;
       if (!targetHandle) throw Error('画布尚未就绪，请稍后重试。');
       const mimeType = await detectImageMime(file);
       const typedBlob = file.type === mimeType ? file : new Blob([file], { type: mimeType });
@@ -1086,16 +1109,17 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
       const id = uid();
       const imgFile = imageFile(id, dataURL, mimeType);
       const { width: naturalWidth, height: naturalHeight } = await loadImageDimensions(dataURL);
-      if (!isTargetActive()) return;
+      if (!isSurfaceActive(surface)) return false;
       const v = await waitForViewport(targetHandle);
-      if (!isTargetActive()) return;
+      if (!isSurfaceActive(surface)) return false;
       if (v.width <= 0 || v.height <= 0) throw Error('画布视图尚未恢复，请重试。');
-      if (!await session.acceptFiles({ [id]: imgFile }, isTargetActive)) return;
+      if (!await session.acceptFiles({ [id]: imgFile }, () => isSurfaceActive(surface))) return false;
       const fit = Math.min(1, (v.width / v.zoom) * 0.6 / naturalWidth, (v.height / v.zoom) * 0.6 / naturalHeight);
       const placeAt = at ?? targetHandle.center();
       const elements = convertToExcalidrawElements([{ type: 'image', x: 0, y: 0, width: naturalWidth * fit, height: naturalHeight * fit, fileId: id as NonNullable<Extract<Element, { type: 'image' }>['fileId']> }]);
       await targetHandle.insert(elements, placeAt);
       if (surface === 'body' && !readingRef.current) setTool('select');
+      return true;
     } finally {
       window.clearTimeout(progressTimer);
       if (progressId !== undefined) toast.dismiss(progressId);
@@ -1150,7 +1174,7 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
         const item = items[i];
         const offsetAt: ScenePoint | undefined = bodyDropAt ? [bodyDropAt[0] + i * 24, bodyDropAt[1] + i * 24] : undefined;
         if (item.kind === 'image') {
-          if (!mounted.current || (targetSurface === 'body' && readingRef.current) || (targetSurface === 'scratch' && !scratchOpenRef.current)) break;
+          if (!isSurfaceActive(targetSurface)) break;
           await insertImageBlob(item.file, targetSurface, targetSurface === 'body' ? offsetAt : undefined);
           continue;
         }
@@ -1244,8 +1268,8 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
     }
     host.hoverLink(event.nativeEvent, targetEl, hit.link);
   };
-  function chooseImage() {
-    if (readingRef.current && !scratchOpenRef.current) return;
+  function chooseImage(target?: { surface: 'body' | 'scratch'; at?: ScenePoint }) {
+    if (target ? !isSurfaceActive(target.surface) : (readingRef.current && !scratchOpenRef.current)) return;
     if (clipboardBusy.current) {
       toast.show({ kind: 'info', message: '正在导入图片，请稍候' });
       return;
@@ -1255,14 +1279,19 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
       toast.show({ kind: 'error', message: '图片选择器尚未就绪，请重试。' });
       return;
     }
+    pendingImageTarget.current = target ?? null;
     input.value = '';
     input.click();
   }
   function handleImageInputChange(event: React.ChangeEvent<HTMLInputElement>) {
+    const target = pendingImageTarget.current;
+    pendingImageTarget.current = null;
     const file = event.currentTarget.files?.[0];
     event.currentTarget.value = '';
-    if (!file || (readingRef.current && !scratchOpenRef.current)) return;
-    run(() => insertImageBlob(file, readingRef.current && scratchOpenRef.current ? 'scratch' : 'body'));
+    if (!file) return;
+    const surface: 'body' | 'scratch' = target?.surface ?? (readingRef.current && scratchOpenRef.current ? 'scratch' : 'body');
+    if (!isSurfaceActive(surface)) return;
+    run(() => insertImageBlob(file, surface, target?.at));
   }
   function copySelectedToClipboard(surface: 'body' | 'scratch' = 'body') {
     const handle = surface === 'scratch' ? scratchReady.current : body.current;
@@ -1272,56 +1301,127 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
     const payload = copyInkClipboard(items, { ...session.files, ...handle.api.getFiles() }, session.manifest.id);
     if (!payload) return false;
     void navigator.clipboard?.writeText?.(payload.token).catch(() => {});
-    toast.show({ kind: 'success', message: `已复制 ${payload.elements.length} 项，可在当前或其它笔记中 Ctrl+V 粘贴` });
+    toast.show({ kind: 'success', message: `已复制 ${payload.elements.length} 项，长按画布或按 Ctrl+V 粘贴` });
     return true;
   }
-  async function pasteInkFromClipboard(surface: 'body' | 'scratch' = 'body') {
-    if (clipboardBusy.current) return false;
-    const payload = readInkClipboard();
+  async function pasteInkFromClipboard(
+    surface: 'body' | 'scratch' = 'body',
+    at?: ScenePoint,
+    resolvedPayload?: ClipboardPayload | null,
+  ): Promise<boolean> {
+    if (clipboardBusy.current || !isSurfaceActive(surface)) return false;
+    const payload = resolvedPayload ?? readInkClipboard();
     if (!payload?.elements.length) return false;
     if (surface === 'body' && !body.current) return false;
     clipboardBusy.current = true;
     try {
       const handle = surface === 'scratch' ? await scratchHandle() : body.current;
-      if (!handle || !mounted.current) return false;
-      if (Object.keys(payload.files).length) await session.acceptFiles(payload.files);
-      if (!mounted.current) return false;
+      if (!handle || !isSurfaceActive(surface)) return false;
+      if (Object.keys(payload.files).length && !await session.acceptFiles(payload.files, () => isSurfaceActive(surface))) return false;
+      if (!isSurfaceActive(surface)) return false;
       const elements = prepareClipboardForSession(payload, session.manifest.id);
-      await handle.insert(elements);
-      if (surface === 'body') setTool('select');
+      await handle.insert(elements, at);
+      if (surface === 'body' && !readingRef.current) setTool('select');
       toast.show({ kind: 'success', message: `已粘贴 ${elements.length} 项` });
       return true;
     } finally { clipboardBusy.current = false; }
   }
+  async function insertTextBlock(text: string, surface: 'body' | 'scratch' = 'body', at?: ScenePoint): Promise<boolean> {
+    if (clipboardBusy.current || !isSurfaceActive(surface)) return false;
+    const normalized = text.replace(/\r\n?/g, '\n').trim();
+    if (!normalized) return false;
+    if (surface === 'body' && !body.current) return false;
+    clipboardBusy.current = true;
+    try {
+      const targetHandle = surface === 'scratch' ? await scratchHandle() : body.current;
+      if (!targetHandle || !isSurfaceActive(surface)) return false;
+      const currentPrefs = store.get();
+      const fontSize = currentPrefs.text.size;
+      const v = targetHandle.views.get();
+      const viewportMax = v.width > 0 && v.zoom > 0 ? (v.width / v.zoom) * 0.72 : 560;
+      let maxWidth: number;
+      if (surface === 'body' && paged) {
+        const page = at ? placementAt(targetHandle.layout(), at[1]).page : targetHandle.currentPage().page;
+        const pageMax = Math.max(220, page.width - page.margins.left - page.margins.right - 32);
+        maxWidth = Math.max(220, Math.min(pageMax, viewportMax));
+      } else {
+        maxWidth = Math.min(560, Math.max(220, viewportMax));
+      }
+      let wrapped = normalized;
+      const measureCanvas = createEl('canvas');
+      try {
+        const context = measureCanvas.getContext('2d');
+        if (context) {
+          context.font = `${fontSize}px Helvetica, sans-serif`;
+          const measure = (s: string) => context.measureText(s).width;
+          if (normalized.replace(/\t/g, '        ').split('\n').some(line => measure(line) > maxWidth)) {
+            wrapped = wrapParagraph(normalized, maxWidth, measure);
+          }
+        }
+      } finally {
+        measureCanvas.width = measureCanvas.height = 0;
+      }
+      const elements = convertToExcalidrawElements([{
+        type: 'text',
+        x: 0,
+        y: 0,
+        text: wrapped,
+        originalText: normalized,
+        fontSize,
+        strokeColor: currentPrefs.text.color,
+      }]);
+      const placeAt = at ?? targetHandle.center();
+      await targetHandle.insert(elements, placeAt);
+      if (surface === 'body' && !readingRef.current) setTool('select');
+      return true;
+    } finally { clipboardBusy.current = false; }
+  }
+  async function applyClipboardContent(content: ParsedClipboardContent, surface: 'body' | 'scratch' = 'body', at?: ScenePoint): Promise<boolean> {
+    switch (content.kind) {
+      case 'ink': return pasteInkFromClipboard(surface, at, content.payload);
+      case 'image': return insertImageBlob(content.blob, surface, at);
+      case 'text': return insertTextBlock(content.text, surface, at);
+      case 'empty': return false;
+    }
+  }
+  async function pasteFromButton(surface: 'body' | 'scratch', at?: ScenePoint, anchorPoint?: { clientX: number; clientY: number }) {
+    if (clipboardBusy.current || !isSurfaceActive(surface)) return;
+    const result = await readSystemClipboard();
+    if (!isSurfaceActive(surface)) return;
+    if (result.kind === 'unavailable') {
+      setCanvasOverlay({ kind: 'fallback-paste', surface, at, anchorPoint, hasStoredInk: result.hasStoredInk });
+      return;
+    }
+    if (result.kind === 'empty') {
+      toast.show({ kind: 'info', message: '剪贴板里没有可粘贴的文字或图片' });
+      return;
+    }
+    await applyClipboardContent(result, surface, at);
+  }
+  const openCanvasContextMenu = (surface: 'body' | 'scratch', event: CanvasContextMenuEvent) => {
+    if (resolving || editingCard || practiceDialog || isPreview || !isSurfaceActive(surface)) return;
+    pop.close();
+    setCanvasOverlay(cur => cur?.kind === 'quick-text' ? cur : {
+      kind: 'context-bar',
+      surface,
+      screen: event.screen,
+      scene: event.scene,
+      clientX: event.clientX,
+      clientY: event.clientY,
+    });
+  };
   const onPaste = (event: React.ClipboardEvent) => {
     if (resolving || editingCard || practiceDialog) return;
     const element = event.target as HTMLElement;
-    if (element.closest('input, textarea, select, [contenteditable=true]')) return;
+    if (element.closest('input, textarea, select, [contenteditable="true"]')) return;
     const surface: 'body' | 'scratch' = element.closest('.ink-scratch') ? 'scratch' : 'body';
-    if (reading && surface === 'body') return;
+    if (!isSurfaceActive(surface)) return;
     if (surface === 'body' && !body.current) return;
-    const stored = readInkClipboard();
-    const plainText = event.clipboardData?.getData('text/plain') ?? '';
-    if (stored && plainText === stored.token) {
-      event.preventDefault(); event.stopPropagation();
-      run(() => pasteInkFromClipboard(surface));
-      return;
-    }
-    const items = event.clipboardData?.items ? [...event.clipboardData.items] : [];
-    const imageItem = items.find(item => item.type.startsWith('image/'));
-    if (imageItem) {
-      const blob = imageItem.getAsFile();
-      if (blob) {
-        event.preventDefault(); event.stopPropagation();
-        run(() => insertImageBlob(blob, surface));
-        return;
-      }
-    }
-    const hasExternalClipboard = !!(plainText || items.length || (event.clipboardData?.types?.length ?? 0) > 0);
-    if (!hasExternalClipboard && stored) {
-      event.preventDefault(); event.stopPropagation();
-      run(() => pasteInkFromClipboard(surface));
-    }
+    const parsed = resolveClipboardTransfer(event.clipboardData);
+    if (parsed.kind === 'empty') return;
+    event.preventDefault();
+    event.stopPropagation();
+    run(() => applyClipboardContent(parsed, surface));
   };
 
   // ---------- export ----------
@@ -1621,6 +1721,45 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
     </div>
   </ToolDock>;
 
+  const renderCanvasOverlay = (surface: 'body' | 'scratch') => {
+    if (!canvasOverlay || canvasOverlay.surface !== surface) return null;
+    if (canvasOverlay.kind === 'context-bar') {
+      const { screen, scene, clientX, clientY } = canvasOverlay;
+      return <CanvasContextBar
+        screen={screen}
+        onPaste={() => { setCanvasOverlay(null); run(() => pasteFromButton(surface, scene, { clientX, clientY })); }}
+        onImage={() => { setCanvasOverlay(null); chooseImage({ surface, at: scene }); }}
+        onText={() => setCanvasOverlay({ kind: 'quick-text', surface, screen, scene })}
+        onClose={() => setCanvasOverlay(null)}
+      />;
+    }
+    if (canvasOverlay.kind === 'quick-text') {
+      const { screen, scene } = canvasOverlay;
+      return <QuickTextOverlay
+        screen={screen}
+        onInsert={async text => {
+          try {
+            return await insertTextBlock(text, surface, scene);
+          } catch (error) {
+            report(error);
+            return false;
+          }
+        }}
+        onPasteImage={blob => { setCanvasOverlay(null); run(() => insertImageBlob(blob, surface, scene)); }}
+        onClose={() => setCanvasOverlay(null)}
+      />;
+    }
+    const { at, anchorPoint, hasStoredInk } = canvasOverlay;
+    return <FallbackPasteOverlay
+      anchorPoint={anchorPoint}
+      hasStoredInk={hasStoredInk}
+      onParsed={parsed => { setCanvasOverlay(null); run(() => applyClipboardContent(parsed, surface, at)); }}
+      onPasteStoredInk={() => { setCanvasOverlay(null); run(() => pasteInkFromClipboard(surface, at)); }}
+      onEmpty={() => toast.show({ kind: 'info', message: '剪贴板里没有可粘贴的文字或图片' })}
+      onClose={() => setCanvasOverlay(null)}
+    />;
+  };
+
   return <LayerContext.Provider value={layer}>
     <div ref={setLayer} tabIndex={-1} className={`ink-workspace ink-mode-${manifest.mode}${focus ? ' is-focus' : ''}${reading ? ' is-reading' : ''}${sidebarVisible ? ' has-sidebar' : ''}`} onKeyDownCapture={onKeyDown} onPasteCapture={onPaste}>
       <input ref={imageInputRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" className="ink-file-input" tabIndex={-1} aria-hidden="true" onChange={handleImageInputChange}/>
@@ -1684,7 +1823,9 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
             onToggleTape={handleToggleTape}
             onCardEdit={!paged ? editCard : undefined}
             onAddPage={paged && !reading ? () => addPage() : undefined}
-            onViewChange={() => { if (body.current) host.saveView(body.current.memory()); }}/>
+            onContextMenu={!isPreview && !reading && !resolving && !editingCard && !practiceDialog ? event => openCanvasContextMenu('body', event) : undefined}
+            onViewChange={() => { if (body.current) host.saveView(body.current.memory()); setCanvasOverlay(cur => cur?.kind === 'context-bar' && cur.surface === 'body' ? null : cur); }}/>
+          {renderCanvasOverlay('body')}
           {ruler && !reading && <RulerOverlay ruler={ruler} liveRef={liveRuler} onChange={setRuler} onClose={() => setRuler(null)}/>}
           {zoomWindowOpen && !reading && body.current && <ZoomBoxOverlay views={views} box={zoomBox} liveRef={liveZoomBox} syncRef={zoomBoxSyncRef} onLiveMove={() => zoomPaintRef.current?.()} autoAdvance={zoomAutoAdvance} onChange={setZoomBox} onStep={stepZoomBox}/>}
           {selection && !selection.busy && !marquee && !reading && !editingCard && <SelectionBar views={views} selection={selection}
@@ -1735,8 +1876,10 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
                 });
               }))}
               onReady={handle => { scratch.current = handle; scratchReady.current = handle; setScratchViews(handle.views); for (const waiter of scratchWaiters.current.splice(0)) waiter.resolve(handle); }}
-              onViewChange={() => { if (scratch.current) host.saveView(scratch.current.memory(), 'scratch'); }}
+              onContextMenu={scratchOpen && !isPreview && !resolving && !editingCard && !practiceDialog ? event => openCanvasContextMenu('scratch', event) : undefined}
+              onViewChange={() => { if (scratch.current) host.saveView(scratch.current.memory(), 'scratch'); setCanvasOverlay(cur => cur?.kind === 'context-bar' && cur.surface === 'scratch' ? null : cur); }}
               onError={message => toast.show({ kind: 'error', message })} onSelection={setScratchSelection} onGesture={gesture => gesture === 'undo' ? undo('scratch') : redo('scratch')}/>
+            {renderCanvasOverlay('scratch')}
             <div className="ink-view-controls ink-scratch-view-controls">
               <ZoomControls views={scratchViews} label="草稿纸缩放" fitLabel="草稿纸显示全部内容" onZoom={anchor => pop.toggle('scratch-zoom', anchor)} onFit={() => scratch.current?.zoom('fitAll')}/>
             </div>
@@ -1751,9 +1894,18 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
         <div className="ink-popover-title">插入与排版</div>
         <Menu onDone={pop.close} items={[
           { heading: '对象' },
+          (!reading || scratchOpen) && {
+            icon: 'paste',
+            label: '粘贴',
+            hint: '剪贴板中的文字、图片或笔迹',
+            onSelect: () => {
+              const targetSurface = reading && scratchOpen ? 'scratch' : 'body';
+              run(() => pasteFromButton(targetSurface));
+            },
+          },
           { icon: 'text', label: '文字', hint: 'T · 添加可编辑文字', checked: tool === 'text', onSelect: () => setTool('text') },
           { icon: 'shape', label: '形状', hint: 'S · 矩形、椭圆、箭头与直线', checked: tool === 'shape', onSelect: () => setTool('shape') },
-          { icon: 'image', label: '插入图片', hint: 'I · 从本地选择图片', onSelect: chooseImage },
+          { icon: 'image', label: '插入图片', hint: 'I · 从本地选择图片', onSelect: () => chooseImage() },
           !reading && !!pdf && { icon: 'capture', label: 'PDF 摘录', hint: 'C · 框选 PDF 内容放入草稿纸', checked: tool === 'capture', onSelect: () => setTool('capture') },
           { heading: '排版与学习' },
           !!host.openPractice && { icon: 'rotate', label: '重练本笔记题目', onSelect: openPracticeForDocument },
@@ -1914,6 +2066,230 @@ export function Workspace({ session, pdf, host }: WorkspaceProps) {
   </LayerContext.Provider>;
 }
 
+function handleToolbarArrowKeys(event: React.KeyboardEvent<HTMLDivElement>) {
+  if (isImeComposing(event) || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+  const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
+  if (!buttons.length) return;
+  event.preventDefault(); event.stopPropagation();
+  const doc = event.currentTarget.ownerDocument;
+  const index = Math.max(0, buttons.indexOf(doc.activeElement as HTMLButtonElement));
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
+  buttons[next]?.focus();
+}
+
+function useDismissOnOutsideAndEscape(
+  ref: React.RefObject<HTMLElement | null>,
+  onClose: () => void,
+  dismissOnOutside = true,
+) {
+  const closeRef = useRef(onClose); closeRef.current = onClose;
+  const outsideRef = useRef(dismissOnOutside); outsideRef.current = dismissOnOutside;
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const doc = el.ownerDocument, win = doc.defaultView ?? window;
+    const onOutside = (event: PointerEvent) => {
+      if (outsideRef.current && !el.contains(event.target as Node | null)) closeRef.current();
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || isImeComposing(event)) return;
+      event.preventDefault(); event.stopPropagation();
+      closeRef.current();
+    };
+    doc.addEventListener('pointerdown', onOutside, true);
+    win.addEventListener('keydown', onKey, true);
+    return () => {
+      doc.removeEventListener('pointerdown', onOutside, true);
+      win.removeEventListener('keydown', onKey, true);
+    };
+  }, []);
+}
+
+function useCanvasOverlayPosition(
+  ref: React.RefObject<HTMLDivElement | null>,
+  options: { screen?: ScenePoint; clientX?: number; clientY?: number; centeredX?: boolean },
+) {
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const screenX = options.screen?.[0], screenY = options.screen?.[1];
+  const clientX = options.clientX, clientY = options.clientY;
+  const centeredX = !!options.centeredX;
+  useLayoutEffect(() => {
+    const el = ref.current, parent = el?.parentElement;
+    if (!el || !parent) return;
+    const win = el.ownerDocument.defaultView ?? window;
+    const vv = win.visualViewport;
+    const place = () => {
+      const parentRect = parent.getBoundingClientRect();
+      const pw = parentRect.width || parent.clientWidth;
+      const ph = parentRect.height || parent.clientHeight;
+      if (pw <= 0 || ph <= 0) return;
+      const cw = el.offsetWidth, ch = el.offsetHeight;
+      const effectiveH = vv ? Math.min(ph, Math.max(120, Math.round(vv.offsetTop + vv.height - parentRect.top))) : ph;
+      let ax: number | null = null, ay: number | null = null;
+      if (screenX !== undefined && screenY !== undefined) {
+        ax = screenX;
+        ay = screenY;
+      } else if (clientX !== undefined && clientY !== undefined) {
+        ax = clientX - parentRect.left;
+        ay = clientY - parentRect.top;
+      }
+      const half = cw / 2;
+      const left = centeredX
+        ? (pw <= cw + 16 || ax === null ? Math.round(pw / 2) : Math.round(Math.max(half + 8, Math.min(ax, pw - half - 8))))
+        : (ax === null ? Math.max(8, Math.round((pw - cw) / 2)) : Math.max(8, Math.min(Math.round(ax - half), Math.max(8, pw - cw - 8))));
+      const preferredTop = ay === null
+        ? Math.round(Math.min(effectiveH * 0.3, Math.max(56, (effectiveH - ch) / 2)))
+        : (ay >= ch + 20 ? Math.round(ay - ch - 12) : Math.round(ay + 12));
+      const top = Math.max(8, Math.min(preferredTop, Math.max(8, effectiveH - ch - 8)));
+      setPos(prev => prev && prev.left === left && prev.top === top ? prev : { left, top });
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(el);
+    observer.observe(parent);
+    vv?.addEventListener('resize', place);
+    vv?.addEventListener('scroll', place);
+    return () => {
+      observer.disconnect();
+      vv?.removeEventListener('resize', place);
+      vv?.removeEventListener('scroll', place);
+    };
+  }, [screenX, screenY, clientX, clientY, centeredX]);
+  return pos;
+}
+
+function CanvasContextBar({ screen, onPaste, onImage, onText, onClose }: {
+  screen: ScenePoint; onPaste: () => void; onImage: () => void; onText: () => void; onClose: () => void;
+}) {
+  const barRef = useRef<HTMLDivElement>(null);
+  const pos = useCanvasOverlayPosition(barRef, { screen, centeredX: true });
+  useDismissOnOutsideAndEscape(barRef, onClose);
+  useEffect(() => {
+    const bar = barRef.current;
+    if (!bar || bar.closest('.ink-scratch')) return;
+    return isolateFloatingInput(bar);
+  }, []);
+  return <div ref={barRef} className="ink-context-bar" role="toolbar" aria-label="画布快捷操作" onKeyDown={handleToolbarArrowKeys} style={pos ?? { visibility: 'hidden', left: 0, top: 0 }}>
+    <button type="button" onClick={onPaste}><InkIcon name="paste"/><span>粘贴</span></button>
+    <button type="button" onClick={onImage}><InkIcon name="image"/><span>图片</span></button>
+    <button type="button" onClick={onText}><InkIcon name="text"/><span>文字</span></button>
+  </div>;
+}
+
+function QuickTextOverlay({ screen, onInsert, onPasteImage, onClose }: {
+  screen: ScenePoint; onInsert: (text: string) => Promise<boolean>; onPasteImage: (blob: Blob) => void; onClose: () => void;
+}) {
+  const cardRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const focusedRef = useRef(false);
+  const mountedRef = useRef(true);
+  const [value, setValue] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const hasDraft = value.trim().length > 0;
+  const pos = useCanvasOverlayPosition(cardRef, { screen });
+  useDismissOnOutsideAndEscape(cardRef, onClose, !hasDraft);
+  useEffect(() => () => { mountedRef.current = false; }, []);
+  useEffect(() => {
+    if (!pos || focusedRef.current) return;
+    focusedRef.current = true;
+    textareaRef.current?.focus({ preventScroll: true });
+  }, [pos]);
+  const submit = () => {
+    if (submitting) return;
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    setSubmitting(true);
+    void onInsert(trimmed)
+      .then(ok => {
+        if (ok && mountedRef.current) onClose();
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (mountedRef.current) setSubmitting(false);
+      });
+  };
+  return <div ref={cardRef} className="ink-quick-card ink-quick-text" role="dialog" aria-label="插入文字" style={pos ?? { visibility: 'hidden', left: 0, top: 0 }}>
+    <textarea
+      ref={textareaRef}
+      rows={2}
+      value={value}
+      onChange={event => setValue(event.target.value)}
+      placeholder="输入或粘贴文字…"
+      aria-label="输入或粘贴文字"
+      onTouchStart={event => event.stopPropagation()}
+      onTouchMove={event => event.stopPropagation()}
+      onKeyDown={event => {
+        if (isImeComposing(event)) return;
+        if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+          event.preventDefault(); event.stopPropagation();
+          submit();
+        } else if (event.key === 'Escape') {
+          event.preventDefault(); event.stopPropagation();
+          onClose();
+        }
+      }}
+      onPaste={event => {
+        if (value.trim()) return;
+        const parsed = resolveClipboardTransfer(event.clipboardData);
+        if (parsed.kind === 'image') {
+          event.preventDefault(); event.stopPropagation();
+          onPasteImage(parsed.blob);
+        }
+      }}
+    />
+    <div className="ink-quick-card-actions">
+      <button type="button" onClick={onClose}>取消</button>
+      <button type="button" className="mod-cta" disabled={!hasDraft || submitting} onClick={submit}>插入</button>
+    </div>
+  </div>;
+}
+
+function FallbackPasteOverlay({ anchorPoint, hasStoredInk, onParsed, onPasteStoredInk, onEmpty, onClose }: {
+  anchorPoint?: { clientX: number; clientY: number }; hasStoredInk: boolean;
+  onParsed: (content: ParsedClipboardContent) => void; onPasteStoredInk: () => void; onEmpty: () => void; onClose: () => void;
+}) {
+  const cardRef = useRef<HTMLDivElement>(null);
+  const padRef = useRef<HTMLDivElement>(null);
+  const focusedRef = useRef(false);
+  const pos = useCanvasOverlayPosition(cardRef, { clientX: anchorPoint?.clientX, clientY: anchorPoint?.clientY });
+  useDismissOnOutsideAndEscape(cardRef, onClose);
+  useEffect(() => {
+    if (!pos || focusedRef.current) return;
+    focusedRef.current = true;
+    padRef.current?.focus({ preventScroll: true });
+  }, [pos]);
+  return <div ref={cardRef} className="ink-quick-card ink-fallback-paste" role="dialog" aria-label="粘贴到画布" style={pos ?? { visibility: 'hidden', left: 0, top: 0 }}>
+    <div className="ink-quick-card-title">粘贴到画布</div>
+    <div
+      ref={padRef}
+      contentEditable
+      suppressContentEditableWarning
+      role="textbox"
+      aria-label="粘贴区域"
+      className="ink-paste-pad"
+      data-placeholder="轻点或长按此处，选择「粘贴」"
+      onTouchStart={event => event.stopPropagation()}
+      onTouchMove={event => event.stopPropagation()}
+      onPaste={event => {
+        event.preventDefault(); event.stopPropagation();
+        const parsed = resolveClipboardTransfer(event.clipboardData);
+        if (parsed.kind !== 'empty') onParsed(parsed);
+        else onEmpty();
+      }}
+      onInput={event => {
+        const native = event.nativeEvent as InputEvent;
+        if (native?.isComposing) return;
+        const el = event.currentTarget;
+        if (el.childNodes.length) el.textContent = '';
+      }}
+    />
+    <div className="ink-quick-card-actions">
+      {hasStoredInk && <button type="button" className="ink-quick-secondary" onClick={onPasteStoredInk}>粘贴已复制的笔迹</button>}
+      <button type="button" onClick={onClose}>关闭</button>
+    </div>
+  </div>;
+}
+
 function SelectionBar({ views, selection, onDuplicate, onToggleTape, onRemove, onScratch, onLayers, onColor, onBindParagraph, onMore, onSource, onPractice }: {
   onPractice: () => void;
   views: ViewStore; selection: SelectionInfo; onDuplicate: () => void; onToggleTape?: () => void; onRemove: () => void; onScratch: () => void;
@@ -1935,17 +2311,7 @@ function SelectionBar({ views, selection, onDuplicate, onToggleTape, onRemove, o
   const [x, top, bottom, width, height] = place.split(',').map(Number);
   const above = top > size.height + 18, y = above ? top - size.height - 10 : Math.min(bottom + 14, height - size.height - 8);
   const half = size.width / 2;
-  const onToolbarKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (isImeComposing(event) || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-    const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
-    if (!buttons.length) return;
-    event.preventDefault(); event.stopPropagation();
-    const doc = event.currentTarget.ownerDocument;
-    const index = Math.max(0, buttons.indexOf(doc.activeElement as HTMLButtonElement));
-    const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
-    buttons[next]?.focus();
-  };
-  return <div ref={bar} className="ink-selection-bar" role="toolbar" aria-label={`已选中 ${selection.ids.length} 个对象`} onKeyDown={onToolbarKeyDown} style={{ left: Math.max(half + 8, Math.min(x, width - half - 8)), top: Math.max(8, y) }}>
+  return <div ref={bar} className="ink-selection-bar" role="toolbar" aria-label={`已选中 ${selection.ids.length} 个对象`} onKeyDown={handleToolbarArrowKeys} style={{ left: Math.max(half + 8, Math.min(x, width - half - 8)), top: Math.max(8, y) }}>
     <IconButton icon="duplicate" label="复制一份" onClick={onDuplicate}/>
     <button type="button" onClick={onPractice}>重练</button>
     <IconButton icon="drop" label="颜色与样式" onClick={event => onColor(event.currentTarget)}/>
